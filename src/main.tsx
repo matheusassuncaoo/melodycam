@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import type { HandLandmarker, NormalizedLandmark } from "@mediapipe/tasks-vision";
-import { PRESETS, Synth, validateProject, type Project, type RecordedEvent } from "./music";
+import { PRESETS, SOUND_GROUPS, Synth, validateProject, type Project, type RecordedEvent, type SoundGroup } from "./music";
+import { CALIB_ORDER, CalibrationFlow, isCalibration, type CalibStep, type Calibration } from "./calibration";
 import { PROGRESSIONS, MAJOR_SCALE, OCTAVES, chordName, noteColor, noteLabel, solfege } from "./notes";
 import { SONGS, songRange, staffPitches } from "./songs";
 import { Ema, PinchDetector, VoteFilter, ZoneSelector, pinchRatio, readFingers, type Point } from "./gestures";
@@ -14,17 +15,13 @@ import "@fontsource-variable/manrope";
 import "@fontsource-variable/unbounded";
 import "./tokens.css";
 import "./style.css";
+import "./studio.css";
 
 const BPM = 100;
 const KEY_ROW = ["a", "s", "d", "f", "g", "h", "j", "k"];
-const PINCH_STORAGE = "melodycam-pinch";
+const CALIB_STORAGE = "melodycam-calibration";
 const CONSENT_STORAGE = "melodycam-consent";
 const PRIVACY_URL = "https://github.com/matheusassuncaoo/melodycam/blob/main/PRIVACY.md";
-
-/** Faixas laterais (notas em "Lados"): no desktop evitam os painéis; no celular usam a largura toda. */
-const zoneRange = () => window.innerWidth > 900 ? { min: 0.19, max: 0.81 } : { min: 0.06, max: 0.94 };
-/** Faixas verticais (partitura), como fração da altura da tela. */
-const yBand = () => window.innerWidth > 900 ? { top: 0.12, bottom: 0.6 } : { top: 0.14, bottom: 0.48 };
 
 type Mode = "chords" | "notes" | "song";
 type ChordMethod = "height" | "fingers";
@@ -32,7 +29,6 @@ type NotesAxis = "x" | "y";
 type SongStyle = "sequence" | "staff";
 type Target = { notes: number[]; label: string; type: "chord" | "note"; zone?: number; advance?: boolean };
 type Status = { key: Key; vars?: Record<string, string | number> };
-type Calib = "open" | "close" | "done" | "fail" | null;
 type FrameHand = { points: NormalizedLandmark[]; world: Point[]; sx: number; pinchAt: { x: number; y: number }; anchor: { x: number; y: number } };
 
 /** Tenta resoluções do melhor para o mais simples; "Failed to allocate videosource" costuma ser câmera ocupada, então repete uma vez. */
@@ -61,6 +57,18 @@ function cameraErrorText(error: unknown): string {
   if (name === "NotAllowedError") return t("err.denied");
   if (name === "NotFoundError") return t("err.notFound");
   return error instanceof Error ? error.message : t("err.unknown");
+}
+
+function loadCalibration(): Calibration | null {
+  try {
+    const saved: unknown = JSON.parse(localStorage.getItem(CALIB_STORAGE) ?? "null");
+    return isCalibration(saved) ? saved : null;
+  } catch { return null; }
+}
+
+/** Cabeçalho das folhas que sobem de baixo no celular. */
+function SheetHead({ title, onClose }: { title: string; onClose: () => void }) {
+  return <div className="sheet-head"><span className="grabber" aria-hidden="true" /><strong>{title}</strong><button type="button" onClick={onClose} aria-label={t("sheet.close")}>×</button></div>;
 }
 
 function Seg<T extends string>({ value, options, onChange, label }: { value: T; options: readonly (readonly [T, string])[]; onChange: (next: T) => void; label: string }) {
@@ -130,7 +138,13 @@ function App() {
   const [demoPlaying, setDemoPlaying] = useState(false);
   const [panelsHidden, setPanelsHidden] = useState(false);
   const [glide, setGlide] = useState(0.5);
-  const [calib, setCalib] = useState<Calib>(null);
+  const [calibStep, setCalibStep] = useState<CalibStep | null>(null);
+  const [calibProgress, setCalibProgress] = useState(0);
+  const [calibRetry, setCalibRetry] = useState(false);
+  const [calibration, setCalibration] = useState<Calibration | null>(loadCalibration);
+  const [sheet, setSheet] = useState<"mode" | "sound" | null>(null);
+  const [soundGroup, setSoundGroup] = useState<SoundGroup>("pad");
+  const [liteGlass, setLiteGlass] = useState(false);
   const [privacyOpen, setPrivacyOpen] = useState(false);
 
   const videoRef = useRef<HTMLVideoElement>(null);
@@ -155,7 +169,10 @@ function App() {
   const frameCountRef = useRef(0);
   const lastPinchRef = useRef(0);
   const lastStatusRef = useRef("");
-  const calibRef = useRef<{ step: "open" | "close" | null; samples: number[]; until: number; open: number }>({ step: null, samples: [], until: 0, open: 0 });
+  const flowRef = useRef<CalibrationFlow | null>(null);
+  const calibrationRef = useRef<Calibration | null>(calibration);
+  const playAreaRef = useRef<HTMLDivElement>(null);
+  const slowSecondsRef = useRef(0);
   const modeRef = useRef<Mode>("chords");
   const chordMethodRef = useRef<ChordMethod>("height");
   const notesAxisRef = useRef<NotesAxis>("x");
@@ -196,11 +213,15 @@ function App() {
   useEffect(() => { pinchDetectorRef.current.setSensitivity(sensitivity); }, [sensitivity]);
   useEffect(() => { synthRef.current.setGlide(0.08 + glide * 0.8); }, [glide]);
   useEffect(() => {
-    try {
-      const saved = JSON.parse(localStorage.getItem(PINCH_STORAGE) ?? "null") as { open: number; closed: number } | null;
-      if (saved && Number.isFinite(saved.open) && Number.isFinite(saved.closed)) { pinchDetectorRef.current.setCustom(saved.open, saved.closed); setCalib("done"); }
-    } catch { /* sem calibração salva */ }
+    const saved = calibrationRef.current;
+    if (saved) pinchDetectorRef.current.setCustom(saved.open, saved.closed);
   }, []);
+  // Máquina lenta: depois de 3 s abaixo de 13 fps, o vidro perde o desfoque para aliviar a renderização.
+  useEffect(() => {
+    if (!cameraOn) { slowSecondsRef.current = 0; setLiteGlass(false); return; }
+    if (fps > 0) slowSecondsRef.current = fps < 13 ? slowSecondsRef.current + 1 : 0;
+    if (slowSecondsRef.current >= 3) setLiteGlass(true);
+  }, [fps, cameraOn]);
 
   const chords = PROGRESSIONS[progIndex].chords;
   const song = SONGS[songIndex];
@@ -214,7 +235,7 @@ function App() {
     setMode(next);
     pinchRef.current = false;
     synthRef.current.setBrightness(0.4333);
-    const padPreset = presetIndex <= 3;
+    const padPreset = PRESETS[presetIndex].group === "pad";
     if (next === "chords" && !padPreset) choosePreset(0);
     if (next !== "chords" && padPreset) choosePreset(PRESETS.findIndex((item) => item.id === "piano"));
     say(next === "chords" ? (chordMethodRef.current === "height" ? "status.modeChordsHeight" : "status.modeChordsFingers") : next === "notes" ? "status.modeNotes" : "status.modeSong");
@@ -250,10 +271,32 @@ function App() {
     setSongIndex(index); setSongPos(0);
   };
   const restartSong = () => { stopDemo(); songPosRef.current = 0; setSongPos(0); };
+  const resetCalibrationUi = () => { setCalibStep("find"); setCalibProgress(0); setCalibRetry(false); };
   const startCalibration = () => {
     stopSound();
-    calibRef.current = { step: "open", samples: [], until: performance.now() + 2200, open: 0 };
-    setCalib("open");
+    setSheet(null);
+    flowRef.current = new CalibrationFlow();
+    resetCalibrationUi();
+  };
+  const closeCalibration = () => { flowRef.current = null; setCalibStep(null); };
+
+  /** Área livre do palco, medida na tela: as faixas nunca ficam atrás de cartões, teclado ou painéis. */
+  const playBox = () => {
+    const rect = playAreaRef.current?.getBoundingClientRect();
+    if (!rect) return { left: 0.05, right: 0.95, top: 0.2, bottom: 0.75 };
+    const w = window.innerWidth || 1;
+    const h = window.innerHeight || 1;
+    return { left: rect.left / w, right: rect.right / w, top: rect.top / h, bottom: rect.bottom / h };
+  };
+  /** Faixas verticais: o alcance calibrado da mão, limitado à área livre. */
+  const bandBox = (box: { top: number; bottom: number }) => {
+    const reach = calibrationRef.current;
+    if (reach) {
+      const top = Math.max(box.top, reach.top - 0.04);
+      const bottom = Math.min(box.bottom, reach.bottom + 0.04);
+      if (bottom - top >= 0.22) return { top, bottom };
+    }
+    return { top: box.top, bottom: box.bottom };
   };
 
   /* Osciloscópio */
@@ -298,6 +341,7 @@ function App() {
   const choosePreset = (index: number) => {
     const preset = PRESETS[index];
     setPresetIndex(index);
+    setSoundGroup(preset.group);
     setEcho(preset.echo);
     setSpace(preset.space);
     synthRef.current.setPreset(preset);
@@ -462,6 +506,33 @@ function App() {
     });
     setHandsDetected((previous) => previous === hands.length ? previous : hands.length);
 
+    const flow = flowRef.current;
+    if (flow) {
+      // Durante a calibração não há som nem faixas: só se mede a mão mais à direita.
+      const subject = [...hands].sort((a, b) => a.sx - b.sx)[hands.length - 1];
+      const reading = flow.feed(stamp, subject ? { ratio: pinchRatio(subject.world), y: subject.anchor.y } : null);
+      setCalibStep(reading.step);
+      setCalibRetry(reading.retry);
+      setCalibProgress(Math.round(reading.progress * 20) * 5);
+      drawOverlay(canvas, video, hands.map((hand) => ({
+        points: hand.points, role: hand === subject ? "play" : "idle", pinchActive: false, pinchAt: hand.pinchAt, anchor: hand.anchor,
+        color: ROLE_COLORS[hand === subject ? "play" : "idle"]
+      })), null);
+      const result = flow.result;
+      if (result) {
+        pinchDetectorRef.current.setCustom(result.open, result.closed);
+        pinchDetectorRef.current.reset();
+        calibrationRef.current = result;
+        setCalibration(result);
+        try { localStorage.setItem(CALIB_STORAGE, JSON.stringify(result)); } catch { /* ignorado */ }
+        flowRef.current = null;
+        setCalibStep(null);
+        say("status.calibrated");
+      }
+      pinchRef.current = false;
+      return;
+    }
+
     const currentMode = modeRef.current;
     const prog = PROGRESSIONS[progRef.current];
     const chordHeight = currentMode === "chords" && (prog.select === "height" || chordMethodRef.current === "height");
@@ -469,8 +540,9 @@ function App() {
     const staffSong = currentMode === "song" && songStyleRef.current === "staff";
     const useSelector = (currentMode === "chords" && !chordHeight) || currentMode === "notes";
     const slide = currentMode !== "chords" || chordHeight;
-    const range = zoneRange();
-    const band = yBand();
+    const box = playBox();
+    const range = { min: box.left, max: box.right };
+    const band = bandBox(box);
     const vMin = 1 - band.bottom;
     const vMax = 1 - band.top;
 
@@ -503,25 +575,7 @@ function App() {
       missingRef.current = 0;
       const raw = pinchRatio(player.world);
       const ratio = pinchEmaRef.current.update(raw);
-      const cal = calibRef.current;
-      if (cal.step) {
-        // Calibração: mede a mão aberta e depois fechada, e ajusta os limiares à pessoa.
-        cal.samples.push(raw);
-        if (stamp >= cal.until) {
-          const ordered = [...cal.samples].sort((a, b) => a - b);
-          const median = ordered[Math.floor(ordered.length / 2)];
-          if (ordered.length < 8) { cal.step = null; setCalib("fail"); }
-          else if (cal.step === "open") { cal.open = median; cal.step = "close"; cal.samples = []; cal.until = stamp + 2200; setCalib("close"); }
-          else {
-            cal.step = null;
-            if (cal.open - median > 0.15) {
-              pinchDetectorRef.current.setCustom(cal.open, median);
-              try { localStorage.setItem(PINCH_STORAGE, JSON.stringify({ open: cal.open, closed: median })); } catch { /* ignorado */ }
-              setCalib("done");
-            } else setCalib("fail");
-          }
-        }
-      } else pinching = pinchDetectorRef.current.update(ratio);
+      pinching = pinchDetectorRef.current.update(ratio);
       const meter = Math.round(Math.max(0, Math.min(1, 1 - ratio / 0.9)) * 20) * 5;
       setPinch((previous) => previous === meter ? previous : meter);
 
@@ -569,7 +623,7 @@ function App() {
       const labels = MAJOR_SCALE.map((step) => solfege(base + step));
       overlay = notesVertical
         ? { ...vertical, count: 8, active: zoneRef.current, colors, labels }
-        : { count: 8, min: range.min, max: range.max, active: zoneRef.current, colors, labels };
+        : { count: 8, min: range.min, max: range.max, crossMin: box.top, crossMax: box.bottom, active: zoneRef.current, colors, labels };
       playColor = colors[zoneRef.current];
     } else if (chordHeight) {
       overlay = { ...vertical, count: prog.chords.length, active: chordRef.current, colors: prog.chords.map((item) => item.color), labels: prog.chords.map((item) => item.symbol) };
@@ -634,7 +688,8 @@ function App() {
     zoneSelectorRef.current.reset();
     chordZoneRef.current.reset();
     songZoneRef.current.reset();
-    calibRef.current.step = null;
+    flowRef.current = null;
+    setCalibStep(null);
     pinchRef.current = false;
     lastVideoTimeRef.current = -1;
     stopSound();
@@ -673,6 +728,10 @@ function App() {
       fpsCountRef.current = { frames: 0, since: performance.now() };
       setCameraOn(true);
       say("status.showHands");
+      // Toda vez que a câmera liga, a calibração vem primeiro (dá para reaproveitar a anterior).
+      setSheet(null);
+      flowRef.current = new CalibrationFlow();
+      resetCalibrationUi();
       scheduleFrame();
     } catch (error) {
       stopCamera();
@@ -735,6 +794,7 @@ function App() {
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.repeat || event.target instanceof HTMLInputElement || event.target instanceof HTMLSelectElement) return;
+      if (event.key === "Escape") { setSheet(null); return; }
       if (event.code === "Space") { event.preventDefault(); startSound("manual"); return; }
       const lower = event.key.toLowerCase();
       const row = KEY_ROW.indexOf(lower);
@@ -810,9 +870,10 @@ function App() {
   const ribbon = mode === "song" ? Array.from({ length: 8 }, (_, i) => ({ index: songPos + i, note: song.notes[(songPos + i) % song.notes.length], wrap: songPos + i >= song.notes.length })) : [];
   const heightChords = PROGRESSIONS[progIndex].select === "height" || chordMethod === "height";
   const notesList = zoneMidis.map((midi) => solfege(midi)).join(" ");
-  const calibText = calib === "open" ? t("read.calOpen") : calib === "close" ? t("read.calClose") : calib === "done" ? t("read.calibrated") : calib === "fail" ? t("read.calFail") : "";
 
-  return <div className={`studio ${cameraOn ? "cam-on" : ""} ${panelsHidden ? "hide-panels" : ""}`} data-lang={lang}>
+  const calibrating = cameraOn && calibStep !== null && calibStep !== "done" ? calibStep : null;
+
+  return <div className={`studio ${cameraOn ? "cam-on" : ""} ${panelsHidden ? "hide-panels" : ""} ${liteGlass ? "lite-glass" : ""} mode-${mode}`} data-lang={lang}>
     <video ref={videoRef} className={`camera-video ${cameraOn ? "is-visible" : ""}`} playsInline muted autoPlay aria-label="Camera" />
     <div className="camera-vignette" aria-hidden="true" />
     <canvas ref={canvasRef} className="hand-overlay" aria-hidden="true" />
@@ -828,15 +889,16 @@ function App() {
       </div>
       <div className="header-actions">
         <LangSwitch />
-        <button type="button" className="btn ghost" onClick={() => setGuideOpen((value) => !value)} aria-expanded={guideOpen}>{t("head.guide")}</button>
-        {cameraOn && <button type="button" className="btn ghost" onClick={() => setSwapHands((value) => !value)}>{swapHands ? t("head.swapped") : t("head.swap")}</button>}
+        <button type="button" className="btn ghost guide-btn" onClick={() => setGuideOpen((value) => !value)} aria-expanded={guideOpen} aria-label={t("head.guide")}><span className="wide-only">{t("head.guide")}</span><span className="narrow-only" aria-hidden="true">?</span></button>
+        {cameraOn && <button type="button" className="btn ghost desktop-only" onClick={() => setSwapHands((value) => !value)}>{swapHands ? t("head.swapped") : t("head.swap")}</button>}
         {cameraOn && <button type="button" className="btn ghost desktop-only" onClick={() => setPanelsHidden((value) => !value)}>{panelsHidden ? t("head.showPanels") : t("head.hidePanels")}</button>}
-        <button type="button" className="btn primary" onClick={cameraOn ? stopCamera : requestCamera} disabled={loading}>{loading ? t("head.preparing") : cameraOn ? t("head.stop") : t("head.start")}</button>
+        <button type="button" className="btn primary" onClick={cameraOn ? stopCamera : requestCamera} disabled={loading}>{loading ? t("head.preparing") : <><span className="wide-only">{cameraOn ? t("head.stop") : t("head.start")}</span><span className="narrow-only">{cameraOn ? t("head.stopShort") : t("head.startShort")}</span></>}</button>
       </div>
     </header>
 
     <main className="performance">
-      <aside className="panel glass" aria-label={t("mode.aria")}>
+      <aside className={`panel panel-mode glass ${sheet === "mode" ? "open" : ""}`} aria-label={t("mode.aria")}>
+        <SheetHead title={t("sheet.mode")} onClose={() => setSheet(null)} />
         <Seg label={t("mode.aria")} value={mode} onChange={selectMode} options={[["chords", t("mode.chords")], ["notes", t("mode.notes")], ["song", t("mode.song")]]} />
 
         {mode === "chords" && <>
@@ -870,37 +932,74 @@ function App() {
       </aside>
 
       <section className="stage" aria-label={t("stage.aria")}>
-        {!cameraOn && <div className="hero">
-          <LogoMark size={72} />
-          <h1>{t("stage.h1a")}<span>{t("stage.h1b")}</span></h1>
-          <p>{t("stage.p")}</p>
-          <button type="button" className="btn primary large" onClick={requestCamera} disabled={loading}>{loading ? t("head.preparing") : t("head.start")}</button>
-          <small>{t("stage.small")}</small>
-        </div>}
-        <div className={`now ${cameraOn ? "compact" : ""} ${playing ? "sounding" : ""}`} style={{ "--note": nowColor } as React.CSSProperties}>
-          <span className="now-caption">{nowCaption}</span>
-          <strong>{nowText}</strong>
-          <span className="now-name">{nowName}</span>
+        <div className="stage-top">
+          <div className={`now glass ${playing ? "sounding" : ""}`} style={{ "--note": nowColor } as React.CSSProperties}>
+            <strong>{nowText}</strong>
+            <span className="now-text"><span className="now-caption">{nowCaption}</span><span className="now-name">{nowName}</span></span>
+          </div>
+          {mode === "song" && <div className="ribbon" aria-label={t("song.ribbon")}>{ribbon.map(({ index, note, wrap }) =>
+            <span key={index} className={index === songPos ? "current" : ""} style={{ "--note": noteColor(note.midi) } as React.CSSProperties}>{wrap ? "↺ " : ""}{solfege(note.midi)}</span>)}
+            <small>{songPos + 1}/{song.notes.length}</small></div>}
+          {!calibrating && <div className="stage-hint" role="status" aria-live="polite">{t(status.key, status.vars)}</div>}
         </div>
-        {mode === "song" && <div className="ribbon" aria-label={t("song.ribbon")}>{ribbon.map(({ index, note, wrap }) =>
-          <span key={index} className={index === songPos ? "current" : ""} style={{ "--note": noteColor(note.midi) } as React.CSSProperties}>{wrap ? "↺ " : ""}{solfege(note.midi)}</span>)}
-          <small>{songPos + 1}/{song.notes.length}</small></div>}
-        <div className="stage-hint" role="status" aria-live="polite">{t(status.key, status.vars)}</div>
+        <div className="play-area" ref={playAreaRef}>
+          {!cameraOn && <div className="hero">
+            <LogoMark size={64} />
+            <h1>{t("stage.h1a")}<span>{t("stage.h1b")}</span></h1>
+            <p>{t("stage.p")}</p>
+            <button type="button" className="btn primary large" onClick={requestCamera} disabled={loading}>{loading ? t("head.preparing") : t("head.start")}</button>
+            <small>{t("stage.small")}</small>
+          </div>}
+          {calibrating && <div className="calib glass" role="dialog" aria-label={t("calib.title")}>
+            <div className="calib-head"><span className="eyebrow">{t("calib.title")}</span><span className="chip">{CALIB_ORDER.indexOf(calibrating) + 1}/{CALIB_ORDER.length}</span></div>
+            <div className="calib-body" aria-live="polite">
+              <span className={`calib-icon ${calibrating}`} aria-hidden="true">{({ find: "✋", open: "✋", close: "🤏", up: "↑", down: "↓", done: "" })[calibrating]}</span>
+              <div><h3>{t(`calib.${calibrating}T` as Key)}</h3><p>{t(`calib.${calibrating}P` as Key)}</p></div>
+            </div>
+            {calibRetry && <p className="tip">{t(calibrating === "up" ? "calib.retryReach" : "calib.retryPinch")}</p>}
+            <div className="meter calib-meter"><i style={{ width: `${calibProgress}%` }} /></div>
+            <div className="calib-actions">
+              <button type="button" className="btn ghost" onClick={closeCalibration}>{calibration ? t("calib.useSaved") : t("calib.skip")}</button>
+            </div>
+          </div>}
+        </div>
+        <div className="bottom-zone">
+          <Keyboard low={keyboard.low} high={keyboard.high} showSharps={keyboard.showSharps} lit={lit} next={next}
+            onDown={(midi) => playKey(midi)} onUp={stopSound} />
+          <div className="performance-dock glass">
+            <button className={`play-button ${playing ? "active" : ""}`} type="button" onPointerDown={(event) => { event.currentTarget.setPointerCapture(event.pointerId); startSound("manual"); }} onPointerUp={stopSound} onPointerCancel={stopSound} onLostPointerCapture={stopSound}><span>{playing && activeInput === "manual" ? "◉" : "▶"}</span><strong>{mode === "chords" ? t("dock.holdChord") : mode === "notes" ? t("dock.playNote") : t("dock.nextNote")}</strong></button>
+            <button type="button" className="btn ghost mobile-only sheet-trigger" onClick={() => setSheet("mode")} aria-expanded={sheet === "mode"}>{t(`mode.${mode}` as Key)} ▴</button>
+            <button type="button" className="btn ghost mobile-only sheet-trigger" onClick={() => setSheet("sound")} aria-expanded={sheet === "sound"}>♪ {tr(PRESETS[presetIndex].name)}</button>
+            <span className="key-hint">{t("dock.space")}</span>
+            <span className="dock-divider" />
+            <button className={`btn ghost ${recording ? "record-active" : ""}`} type="button" onClick={toggleRecording}><span className="record-dot" />{recording ? t("dock.stopRec") : t("dock.record")}</button>
+            <button type="button" className="btn ghost" onClick={playRecording} disabled={!events.length || recording}>{t("dock.listen")}</button>
+            <button type="button" className="btn ghost" onClick={() => setEvents((current) => current.slice(0, -1))} disabled={!events.length || recording}>{t("dock.undo")}</button>
+            <button type="button" className="btn ghost" onClick={saveProject} disabled={!events.length}>{t("dock.save")}</button>
+            <button type="button" className="btn ghost" onClick={() => fileRef.current?.click()}>{t("dock.open")}</button>
+            <input ref={fileRef} hidden type="file" accept="application/json,.json" onChange={(event) => { void openProject(event.target.files?.[0]); event.target.value = ""; }} />
+            <div className="sequence">{events.length ? events.map((event, index) => <span key={`${index}-${event.startBeat}`}><strong>{event.symbol}</strong></span>) : <span>{recording ? t("dock.recording") : t("dock.empty")}</span>}</div>
+            <canvas ref={scopeRef} className="scope" aria-label={t("dock.scope")} />
+          </div>
+        </div>
       </section>
 
-      <aside className="panel glass" aria-label={t("sound.title")}>
+      <aside className={`panel panel-sound glass ${sheet === "sound" ? "open" : ""}`} aria-label={t("sound.title")}>
+        <SheetHead title={t("sheet.sound")} onClose={() => setSheet(null)} />
         {cameraOn && <div className="readout">
           <div className="field-label">{t("read.title")}</div>
           <div className="readout-row"><span>{t("read.fingers")}</span><b>{handsDetected ? fingers : "–"}</b></div>
           <div className="readout-row"><span>{t("read.pinch")}</span><div className="meter"><i style={{ width: `${pinch}%` }} /></div></div>
           <label className="slider"><span>{t("read.sensitivity")} <b>{Math.round(sensitivity * 100)}%</b></span>
-            <input type="range" min="0" max="1" step="0.01" value={sensitivity} onChange={(event) => { setSensitivity(Number(event.target.value)); setCalib(null); try { localStorage.removeItem(PINCH_STORAGE); } catch { /* ignorado */ } }} /></label>
-          <button type="button" className="btn ghost" onClick={startCalibration} disabled={calib === "open" || calib === "close"}>{t("read.calibrate")}</button>
-          {calibText && <p className={`tip ${calib === "done" ? "ok" : ""}`}>{calibText}</p>}
+            <input type="range" min="0" max="1" step="0.01" value={sensitivity} onChange={(event) => { setSensitivity(Number(event.target.value)); }} /></label>
+          <button type="button" className="btn ghost" onClick={startCalibration} disabled={calibrating !== null}>{t("read.calibrate")}</button>
+          {calibration && <p className="tip ok">{t("read.calibrated")}</p>}
+          <button type="button" className="btn ghost mobile-only" onClick={() => setSwapHands((value) => !value)}>{swapHands ? t("head.swapped") : t("head.swap")}</button>
         </div>}
         {cameraOn && fps > 0 && fps < 20 && <p className="tip">{t("read.tip")}</p>}
         <div className="field-label">{t("sound.title")}</div>
-        <div className="preset-grid">{PRESETS.map((preset, index) => <button key={preset.id} type="button" className={`preset-card ${presetIndex === index ? "active" : ""}`} onClick={() => choosePreset(index)} aria-pressed={presetIndex === index}><strong>{tr(preset.name)}</strong><small>{tr(preset.mood)}</small></button>)}</div>
+        <Seg label={t("sound.groups")} value={soundGroup} onChange={setSoundGroup} options={SOUND_GROUPS.map((group) => [group, t(`sound.group.${group}` as Key)] as const)} />
+        <div className="preset-grid">{PRESETS.map((preset, index) => preset.group !== soundGroup ? null : <button key={preset.id} type="button" className={`preset-card ${presetIndex === index ? "active" : ""}`} onClick={() => choosePreset(index)} aria-pressed={presetIndex === index}><strong>{tr(preset.name)}</strong><small>{tr(preset.mood)}</small></button>)}</div>
         <div className="effects">
           <label className="slider"><span>{t("sound.echo")} <b>{Math.round(echo * 100)}%</b></span><input type="range" min="0" max="1" step="0.01" value={echo} onChange={(event) => { const value = Number(event.target.value); setEcho(value); synthRef.current.setEffects(value, space); }} /></label>
           <label className="slider"><span>{t("sound.space")} <b>{Math.round(space * 100)}%</b></span><input type="range" min="0" max="1" step="0.01" value={space} onChange={(event) => { const value = Number(event.target.value); setSpace(value); synthRef.current.setEffects(echo, value); }} /></label>
@@ -908,24 +1007,7 @@ function App() {
         </div>
       </aside>
     </main>
-
-    <div className="bottom-zone">
-      <Keyboard low={keyboard.low} high={keyboard.high} showSharps={keyboard.showSharps} lit={lit} next={next}
-        onDown={(midi) => playKey(midi)} onUp={stopSound} />
-      <div className="performance-dock glass">
-        <button className={`play-button ${playing ? "active" : ""}`} type="button" onPointerDown={(event) => { event.currentTarget.setPointerCapture(event.pointerId); startSound("manual"); }} onPointerUp={stopSound} onPointerCancel={stopSound} onLostPointerCapture={stopSound}><span>{playing && activeInput === "manual" ? "◉" : "▶"}</span><strong>{mode === "chords" ? t("dock.holdChord") : mode === "notes" ? t("dock.playNote") : t("dock.nextNote")}</strong></button>
-        <span className="key-hint">{t("dock.space")}</span>
-        <span className="dock-divider" />
-        <button className={`btn ghost ${recording ? "record-active" : ""}`} type="button" onClick={toggleRecording}><span className="record-dot" />{recording ? t("dock.stopRec") : t("dock.record")}</button>
-        <button type="button" className="btn ghost" onClick={playRecording} disabled={!events.length || recording}>{t("dock.listen")}</button>
-        <button type="button" className="btn ghost" onClick={() => setEvents((current) => current.slice(0, -1))} disabled={!events.length || recording}>{t("dock.undo")}</button>
-        <button type="button" className="btn ghost" onClick={saveProject} disabled={!events.length}>{t("dock.save")}</button>
-        <button type="button" className="btn ghost" onClick={() => fileRef.current?.click()}>{t("dock.open")}</button>
-        <input ref={fileRef} hidden type="file" accept="application/json,.json" onChange={(event) => { void openProject(event.target.files?.[0]); event.target.value = ""; }} />
-        <div className="sequence">{events.length ? events.map((event, index) => <span key={`${index}-${event.startBeat}`}><strong>{event.symbol}</strong></span>) : <span>{recording ? t("dock.recording") : t("dock.empty")}</span>}</div>
-        <canvas ref={scopeRef} className="scope" aria-label={t("dock.scope")} />
-      </div>
-    </div>
+    {sheet && <button type="button" className="sheet-backdrop" onClick={() => setSheet(null)} aria-label={t("sheet.close")} />}
 
     {guideOpen && <div className="guide-backdrop" onClick={() => setGuideOpen(false)}><div className="guide glass" role="dialog" aria-modal="true" aria-label={t("head.guide")} onClick={(event) => event.stopPropagation()}>
       <div className="guide-head"><span className="eyebrow">{t("guide.eyebrow")}</span><button type="button" onClick={() => setGuideOpen(false)} aria-label={t("guide.close")}>×</button></div>

@@ -18,7 +18,7 @@ Apenas no armazenamento local (`localStorage`), sem sair do dispositivo:
 | Chave | Conteúdo | Para quê |
 | --- | --- | --- |
 | `melodycam-lang` | `pt` ou `en` | lembrar o idioma |
-| `melodycam-pinch` | dois números da calibração da pinça | lembrar a calibração |
+| `melodycam-calibration` | quatro números: pinça aberta e fechada, alcance alto e baixo da mão | lembrar a calibração |
 | `melodycam-consent` | `1` | lembrar que você aceitou o aviso |
 
 Para apagar, limpe os dados do site nas configurações do navegador.
@@ -49,7 +49,7 @@ Dúvidas ou relatos de problemas: abra uma issue em <https://github.com/matheusa
 - Releases the camera when you turn it off or close the page.
 
 ### Data kept in your browser
-Only in local storage (`localStorage`), never leaving your device: `melodycam-lang` (`pt` or `en`), `melodycam-pinch` (two calibration numbers) and `melodycam-consent` (`1`, so the notice is not shown again). Clear the site data in your browser settings to erase them.
+Only in local storage (`localStorage`), never leaving your device: `melodycam-lang` (`pt` or `en`), `melodycam-calibration` (four numbers: open and closed pinch, highest and lowest hand reach) and `melodycam-consent` (`1`, so the notice is not shown again). Clear the site data in your browser settings to erase them.
 
 ### What we do not do
 - No sign-up, accounts, cookies, analytics, ads or trackers.

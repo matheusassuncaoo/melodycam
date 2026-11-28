@@ -50,7 +50,7 @@ Três modos:
 - **Notas:** Dó Ré Mi Fá Sol Lá Si Dó. A tela se divide em 8 faixas coloridas; deslize a mão direita e junte os dedos. A mão esquerda com 1, 2 ou 3 dedos troca a oitava.
 - **Músicas:** biblioteca com onze melodias, incluindo três originais (Aurora, Maré e Neblina) feitas para combinar com os pads (Escala de Dó, Brilha Brilha Estrelinha, Ode à Alegria, Parabéns pra Você, Jingle Bells, Frère Jacques, Ao Luar e Para Elisa). Cada pinça toca a próxima nota, e "Ouvir" toca a melodia inteira. Novas melodias entram em `src/songs.ts`.
 
-Sem câmera, tudo funciona pelo teclado em tela, pelas teclas A–K ou pela barra de espaço. Há dez timbres, incluindo Abismo e Névoa (dark ambient), Synthwave (supersaw neon) e Dreamscape (pad etéreo com brilho de oitava acima), eco, reverberação, osciloscópio, gravação e projetos em JSON.
+Sem câmera, tudo funciona pelo teclado em tela, pelas teclas A–K ou pela barra de espaço. Há vinte timbres em três grupos: Pads (Abismo, Dreamscape, Coro, Cordas, Subsolo e outros), Teclas (Piano, Neve, Rhodes, Lo-fi, Órgão, Sino) e Synths (Synthwave, Lead 80s, Pluck, Baixo analógico, Drift).
 
 ## Próximo marco
 
@@ -63,6 +63,10 @@ Clicar na logo abre a página de apresentação (`#/sobre`), com a ideia e a se�
 ## Privacidade e licenças
 
 O vídeo da câmera é processado no seu dispositivo e nunca é gravado nem enviado. Um aviso de privacidade (LGPD) aparece antes da primeira ativação. Detalhes em [PRIVACY.md](PRIVACY.md). Licença [MIT](LICENSE); veja também [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md), [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) e [SECURITY.md](SECURITY.md).
+
+## Calibração e celular
+
+Ao ligar a câmera, uma calibração guiada em cinco passos mede a sua pinça (aberta e fechada) e até onde a sua mão alcança, em cima e embaixo. As faixas se ajustam a esse alcance. Dá para pular ou reaproveitar a anterior, e há um botão Recalibrar. A interface é mobile first: no celular os controles ficam em folhas que sobem de baixo e as faixas ocupam só a área livre da tela. O visual de vidro está em `src/studio.css`.
 
 ## Idiomas
 

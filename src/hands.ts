@@ -111,9 +111,8 @@ export function drawOverlay(
       ctx.restore();
     };
     if (axis === "x") {
-      const compact = W <= 900;
-      const top = H * (compact ? 0.2 : 0.4);
-      const bottom = H * (compact ? 0.56 : 0.8);
+      const top = H * (zones.crossMin ?? 0.3);
+      const bottom = H * (zones.crossMax ?? 0.8);
       const bandW = ((zones.max - zones.min) * W) / zones.count;
       for (let i = 0; i < zones.count; i++) {
         const x = zones.min * W + i * bandW;
