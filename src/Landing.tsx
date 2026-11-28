@@ -187,7 +187,7 @@ export function Landing() {
       <div className="footer-links">
         <a className="btn ghost" href={GITHUB_PROFILE} target="_blank" rel="noreferrer">{t("land.github")}</a>
         <a className="btn ghost" href={GITHUB_REPO} target="_blank" rel="noreferrer">{t("land.repo")}</a>
-        <a className="btn ghost" href={`${GITHUB_REPO}/blob/main/PRIVACY.md`} target="_blank" rel="noreferrer">{t("land.privacyLink")}</a>
+        <a className="btn ghost" href="#/privacidade">{t("land.privacyLink")}</a>
         <a className="btn primary" href="#/">{t("land.open")}</a>
       </div>
     </footer>

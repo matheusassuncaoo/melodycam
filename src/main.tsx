@@ -10,7 +10,10 @@ import { ROLE_COLORS, createHandLandmarker, drawOverlay, frameToScreen, type Dra
 import { Keyboard } from "./Keyboard";
 import { LogoMark, Wordmark } from "./Logo";
 import { Landing } from "./Landing";
+import { Privacy } from "./Privacy";
 import { LangProvider, LangSwitch, t, tr, useLang, type Key } from "./i18n";
+import { FingerPinch, PINCH_TIPS, PinchStack, THUMB_TIP, chordSlot, curledFingers, fingerRatios, type HandSide } from "./fingerPinch";
+import { OrbRenderer, type OrbHand, type OrbScene } from "./orbs";
 import "@fontsource-variable/manrope";
 import "@fontsource-variable/unbounded";
 import "./tokens.css";
@@ -21,10 +24,14 @@ const BPM = 100;
 const KEY_ROW = ["a", "s", "d", "f", "g", "h", "j", "k"];
 const CALIB_STORAGE = "melodycam-calibration";
 const CONSENT_STORAGE = "melodycam-consent";
-const PRIVACY_URL = "https://github.com/matheusassuncaoo/melodycam/blob/main/PRIVACY.md";
+const PRIVACY_URL = "#/privacidade";
 
 type Mode = "chords" | "notes" | "song";
-type ChordMethod = "height" | "fingers";
+type ChordMethod = "pinch" | "height" | "fingers";
+/** Progressões com mais de 5 acordes não cabem na contagem de dedos: caem no modo Pinças. */
+const effectiveMethod = (method: ChordMethod, progression: number): ChordMethod =>
+  method === "fingers" && PROGRESSIONS[progression].select === "height" ? "pinch" : method;
+const METHOD_STATUS = { pinch: "status.modeChordsPinch", height: "status.modeChordsHeight", fingers: "status.modeChordsFingers" } as const;
 type NotesAxis = "x" | "y";
 type SongStyle = "sequence" | "staff";
 type Target = { notes: number[]; label: string; type: "chord" | "note"; zone?: number; advance?: boolean };
@@ -108,7 +115,7 @@ function App() {
   const [mode, setMode] = useState<Mode>("chords");
   const [chord, setChord] = useState(0);
   const [progIndex, setProgIndex] = useState(0);
-  const [chordMethod, setChordMethod] = useState<ChordMethod>("height");
+  const [chordMethod, setChordMethod] = useState<ChordMethod>("pinch");
   const [notesAxis, setNotesAxis] = useState<NotesAxis>("x");
   const [songStyle, setSongStyle] = useState<SongStyle>("sequence");
   const [octave, setOctave] = useState(1);
@@ -136,7 +143,6 @@ function App() {
   const [fingers, setFingers] = useState(0);
   const [pinch, setPinch] = useState(0);
   const [demoPlaying, setDemoPlaying] = useState(false);
-  const [panelsHidden, setPanelsHidden] = useState(false);
   const [glide, setGlide] = useState(0.5);
   const [calibStep, setCalibStep] = useState<CalibStep | null>(null);
   const [calibProgress, setCalibProgress] = useState(0);
@@ -174,7 +180,13 @@ function App() {
   const playAreaRef = useRef<HTMLDivElement>(null);
   const slowSecondsRef = useRef(0);
   const modeRef = useRef<Mode>("chords");
-  const chordMethodRef = useRef<ChordMethod>("height");
+  const chordMethodRef = useRef<ChordMethod>("pinch");
+  const orbCanvasRef = useRef<HTMLCanvasElement>(null);
+  const orbSceneRef = useRef<OrbScene | null>(null);
+  const orbRendererRef = useRef(new OrbRenderer());
+  const fingerPinchRef = useRef({ left: new FingerPinch(), right: new FingerPinch() });
+  const pinchStackRef = useRef(new PinchStack());
+  const singleSideRef = useRef<HandSide>("right");
   const notesAxisRef = useRef<NotesAxis>("x");
   const songStyleRef = useRef<SongStyle>("sequence");
   const chordRef = useRef(0);
@@ -210,11 +222,16 @@ function App() {
 
   useEffect(() => { recordRef.current = recording; }, [recording]);
   useEffect(() => { swapRef.current = swapHands; }, [swapHands]);
-  useEffect(() => { pinchDetectorRef.current.setSensitivity(sensitivity); }, [sensitivity]);
+  useEffect(() => {
+    pinchDetectorRef.current.setSensitivity(sensitivity);
+    const engage = 0.22 + sensitivity * 0.23;
+    fingerPinchRef.current.left.setThresholds(engage, engage + 0.19);
+    fingerPinchRef.current.right.setThresholds(engage, engage + 0.19);
+  }, [sensitivity]);
   useEffect(() => { synthRef.current.setGlide(0.08 + glide * 0.8); }, [glide]);
   useEffect(() => {
     const saved = calibrationRef.current;
-    if (saved) pinchDetectorRef.current.setCustom(saved.open, saved.closed);
+    if (saved) applyPinchCalibration(saved);
   }, []);
   // Máquina lenta: depois de 3 s abaixo de 13 fps, o vidro perde o desfoque para aliviar a renderização.
   useEffect(() => {
@@ -228,17 +245,30 @@ function App() {
   const octaveBase = OCTAVES[octave].base;
   const zoneMidis = useMemo(() => MAJOR_SCALE.map((step) => octaveBase + step), [octaveBase]);
 
+  const applyPinchCalibration = useCallback((saved: Calibration) => {
+    pinchDetectorRef.current.setCustom(saved.open, saved.closed);
+    const span = Math.max(0.12, saved.open - saved.closed);
+    for (const detector of [fingerPinchRef.current.left, fingerPinchRef.current.right]) detector.setThresholds(saved.closed + span * 0.4, saved.closed + span * 0.65);
+  }, []);
+  const resetPinches = useCallback(() => {
+    fingerPinchRef.current.left.reset();
+    fingerPinchRef.current.right.reset();
+    pinchStackRef.current.reset();
+    orbSceneRef.current = null;
+  }, []);
+
   const selectMode = (next: Mode) => {
     stopSound();
     stopDemo();
     modeRef.current = next;
     setMode(next);
     pinchRef.current = false;
+    resetPinches();
     synthRef.current.setBrightness(0.4333);
     const padPreset = PRESETS[presetIndex].group === "pad";
     if (next === "chords" && !padPreset) choosePreset(0);
     if (next !== "chords" && padPreset) choosePreset(PRESETS.findIndex((item) => item.id === "piano"));
-    say(next === "chords" ? (chordMethodRef.current === "height" ? "status.modeChordsHeight" : "status.modeChordsFingers") : next === "notes" ? "status.modeNotes" : "status.modeSong");
+    say(next === "chords" ? METHOD_STATUS[effectiveMethod(chordMethodRef.current, progRef.current)] : next === "notes" ? "status.modeNotes" : "status.modeSong");
   };
   const pickChord = (index: number) => {
     chordRef.current = index;
@@ -256,11 +286,13 @@ function App() {
     stopSound();
     progRef.current = index;
     chordRef.current = 0;
+    pinchRef.current = false;
+    resetPinches();
     chordZoneRef.current = new ZoneSelector(PROGRESSIONS[index].chords.length, 0, 1, 0.3);
     setProgIndex(index);
     setChord(0);
   };
-  const pickChordMethod = (next: ChordMethod) => { stopSound(); chordMethodRef.current = next; setChordMethod(next); chordZoneRef.current.reset(); say(next === "height" ? "status.modeChordsHeight" : "status.modeChordsFingers"); };
+  const pickChordMethod = (next: ChordMethod) => { stopSound(); pinchRef.current = false; resetPinches(); chordMethodRef.current = next; setChordMethod(next); chordZoneRef.current.reset(); say(METHOD_STATUS[next]); };
   const pickNotesAxis = (next: NotesAxis) => { stopSound(); notesAxisRef.current = next; setNotesAxis(next); zoneSelectorRef.current.reset(); };
   const pickSongStyle = (next: SongStyle) => { stopSound(); songStyleRef.current = next; setSongStyle(next); songZoneRef.current.reset(); };
   const pickOctave = (index: number) => { octaveRef.current = index; setOctave(index); };
@@ -274,6 +306,8 @@ function App() {
   const resetCalibrationUi = () => { setCalibStep("find"); setCalibProgress(0); setCalibRetry(false); };
   const startCalibration = () => {
     stopSound();
+    pinchRef.current = false;
+    resetPinches();
     setSheet(null);
     flowRef.current = new CalibrationFlow();
     resetCalibrationUi();
@@ -298,6 +332,25 @@ function App() {
     }
     return { top: box.top, bottom: box.bottom };
   };
+
+  /* Orbes: laço próprio na taxa da tela, independente dos quadros da câmera */
+  useEffect(() => {
+    if (!cameraOn) return;
+    const calm = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    const renderer = orbRendererRef.current;
+    const canvas = orbCanvasRef.current;
+    let frame = 0;
+    const loop = (time: number) => {
+      if (canvas) renderer.draw(canvas, orbSceneRef.current, orbSceneRef.current ? synthRef.current.getWaveform() : null, time, calm);
+      frame = requestAnimationFrame(loop);
+    };
+    frame = requestAnimationFrame(loop);
+    return () => {
+      cancelAnimationFrame(frame);
+      renderer.reset();
+      canvas?.getContext("2d")?.clearRect(0, 0, canvas.width, canvas.height);
+    };
+  }, [cameraOn]);
 
   /* Osciloscópio */
   useEffect(() => {
@@ -479,6 +532,66 @@ function App() {
     return work;
   };
 
+  /** Modo Pinças: o polegar é a base e cada dedo encostado nele toca um acorde, com uma ou duas mãos. */
+  const playPinches = (hands: FrameHand[], stamp: number, canvas: HTMLCanvasElement, video: HTMLVideoElement) => {
+    const chords = PROGRESSIONS[progRef.current].chords;
+    const source = { w: video.videoWidth || 1280, h: video.videoHeight || 720 };
+    const view = { w: canvas.clientWidth || window.innerWidth, h: canvas.clientHeight || window.innerHeight };
+    const sorted = [...hands].sort((a, b) => a.sx - b.sx);
+    const bySide: Partial<Record<HandSide, FrameHand>> = {};
+    if (sorted.length >= 2) { bySide.left = sorted[0]; bySide.right = sorted[sorted.length - 1]; }
+    else if (sorted.length === 1) {
+      // Margem no meio da tela para a mão não ficar pulando de lado.
+      const x = sorted[0].sx;
+      if (x > 0.55) singleSideRef.current = "right"; else if (x < 0.45) singleSideRef.current = "left";
+      bySide[singleSideRef.current] = sorted[0];
+    }
+
+    const held: { id: string; slot: number; side: HandSide }[] = [];
+    const scene: OrbHand[] = [];
+    let nearness = 0;
+    for (const side of ["left", "right"] as const) {
+      const hand = bySide[side];
+      const detector = fingerPinchRef.current[side];
+      const ratios = hand ? fingerRatios(hand.world) : null;
+      const finger = detector.update(ratios, stamp, hand ? curledFingers(hand.world) : []);
+      const bank: HandSide = swapRef.current ? (side === "left" ? "right" : "left") : side;
+      const handCount = Math.max(1, hands.length);
+      const playingSlot = chordSlot(bank, finger, chords.length, handCount);
+      if (playingSlot >= 0) held.push({ id: `${side}:${playingSlot}`, slot: playingSlot, side });
+      if (!hand || !ratios) continue;
+      const toScreen = (index: number) => frameToScreen(hand.points[index], source, view);
+      const fingers = PINCH_TIPS.flatMap((tip, index) => {
+        const slot = chordSlot(bank, index, chords.length, handCount);
+        if (slot < 0) return [];
+        const closeness = Math.max(0, Math.min(1, (0.95 - ratios[index]) / (0.95 - detector.engageAt)));
+        nearness = Math.max(nearness, closeness);
+        return [{ slot, ...toScreen(tip), label: chords[slot].symbol, color: chords[slot].color, closeness, active: index === finger }];
+      });
+      scene.push({ key: side, thumb: toScreen(THUMB_TIP), fingers });
+    }
+
+    const current = pinchStackRef.current.update(held.map((item) => item.id));
+    const lead = held.find((item) => item.id === current);
+    if (lead) {
+      if (lead.slot !== chordRef.current) pickChord(lead.slot);
+      if (!playingRef.current) startSound("camera");
+      pinchRef.current = true;
+      const palm = bySide[lead.side];
+      if (palm) synthRef.current.setBrightness(1 - anchorYRef.current.update(palm.anchor.y));
+    } else if (pinchRef.current) {
+      stopSound();
+      pinchRef.current = false;
+    }
+    orbSceneRef.current = { hands: scene, leading: current };
+    const meter = Math.round(nearness * 20) * 5;
+    setPinch((previous) => previous === meter ? previous : meter);
+    drawOverlay(canvas, video, [], null);
+    if (hands.length === 0) say("status.noHands");
+    else if (lead) say("status.playingLabel", { label: chords[lead.slot].symbol });
+    else say("status.pinchHint");
+  };
+
   const processFrame = useCallback(() => {
     const video = videoRef.current;
     const canvas = canvasRef.current;
@@ -514,13 +627,14 @@ function App() {
       setCalibStep(reading.step);
       setCalibRetry(reading.retry);
       setCalibProgress(Math.round(reading.progress * 20) * 5);
+      orbSceneRef.current = null;
       drawOverlay(canvas, video, hands.map((hand) => ({
         points: hand.points, role: hand === subject ? "play" : "idle", pinchActive: false, pinchAt: hand.pinchAt, anchor: hand.anchor,
         color: ROLE_COLORS[hand === subject ? "play" : "idle"]
       })), null);
       const result = flow.result;
       if (result) {
-        pinchDetectorRef.current.setCustom(result.open, result.closed);
+        applyPinchCalibration(result);
         pinchDetectorRef.current.reset();
         calibrationRef.current = result;
         setCalibration(result);
@@ -535,6 +649,11 @@ function App() {
 
     const currentMode = modeRef.current;
     const prog = PROGRESSIONS[progRef.current];
+    if (currentMode === "chords" && effectiveMethod(chordMethodRef.current, progRef.current) === "pinch") {
+      playPinches(hands, stamp, canvas, video);
+      return;
+    }
+    orbSceneRef.current = null;
     const chordHeight = currentMode === "chords" && (prog.select === "height" || chordMethodRef.current === "height");
     const notesVertical = currentMode === "notes" && notesAxisRef.current === "y";
     const staffSong = currentMode === "song" && songStyleRef.current === "staff";
@@ -690,6 +809,7 @@ function App() {
     songZoneRef.current.reset();
     flowRef.current = null;
     setCalibStep(null);
+    resetPinches();
     pinchRef.current = false;
     lastVideoTimeRef.current = -1;
     stopSound();
@@ -868,15 +988,23 @@ function App() {
   const nowText = mode === "chords" ? chords[chord].symbol : solfege(focusMidi);
   const nowName = mode === "chords" ? chordName(chords[chord]) : mode === "notes" ? t("notes.octave", { oct: tr(OCTAVES[octave].name).toLowerCase(), note: noteLabel(focusMidi) }) : tr(song.title);
   const ribbon = mode === "song" ? Array.from({ length: 8 }, (_, i) => ({ index: songPos + i, note: song.notes[(songPos + i) % song.notes.length], wrap: songPos + i >= song.notes.length })) : [];
-  const heightChords = PROGRESSIONS[progIndex].select === "height" || chordMethod === "height";
+  const shownMethod = effectiveMethod(chordMethod, progIndex);
+  const methodOptions: [ChordMethod, string][] = [["pinch", t("chords.pinch")], ["height", t("chords.height")]];
+  if (PROGRESSIONS[progIndex].select === "fingers") methodOptions.push(["fingers", t("chords.fingers")]);
+  /** No modo Pinças, qual dedo (e qual mão) toca cada acorde. */
+  const fingerOf = (index: number) => {
+    const finger = t(`finger.${index % 4}` as Key);
+    return chords.length > 4 ? `${finger}, ${t(index < 4 ? "hand.left" : "hand.right")}` : finger;
+  };
   const notesList = zoneMidis.map((midi) => solfege(midi)).join(" ");
 
   const calibrating = cameraOn && calibStep !== null && calibStep !== "done" ? calibStep : null;
 
-  return <div className={`studio ${cameraOn ? "cam-on" : ""} ${panelsHidden ? "hide-panels" : ""} ${liteGlass ? "lite-glass" : ""} mode-${mode}`} data-lang={lang}>
+  return <div className={`studio ${cameraOn ? "cam-on" : ""} ${liteGlass ? "lite-glass" : ""} mode-${mode}`} data-lang={lang}>
     <video ref={videoRef} className={`camera-video ${cameraOn ? "is-visible" : ""}`} playsInline muted autoPlay aria-label="Camera" />
     <div className="camera-vignette" aria-hidden="true" />
     <canvas ref={canvasRef} className="hand-overlay" aria-hidden="true" />
+    <canvas ref={orbCanvasRef} className="hand-overlay orb-overlay" aria-hidden="true" />
     <div className="atmosphere" aria-hidden="true"><div className="aura aura-one" /><div className="aura aura-two" /></div>
 
     <header className="studio-header glass">
@@ -890,8 +1018,6 @@ function App() {
       <div className="header-actions">
         <LangSwitch />
         <button type="button" className="btn ghost guide-btn" onClick={() => setGuideOpen((value) => !value)} aria-expanded={guideOpen} aria-label={t("head.guide")}><span className="wide-only">{t("head.guide")}</span><span className="narrow-only" aria-hidden="true">?</span></button>
-        {cameraOn && <button type="button" className="btn ghost desktop-only" onClick={() => setSwapHands((value) => !value)}>{swapHands ? t("head.swapped") : t("head.swap")}</button>}
-        {cameraOn && <button type="button" className="btn ghost desktop-only" onClick={() => setPanelsHidden((value) => !value)}>{panelsHidden ? t("head.showPanels") : t("head.hidePanels")}</button>}
         <button type="button" className="btn primary" onClick={cameraOn ? stopCamera : requestCamera} disabled={loading}>{loading ? t("head.preparing") : <><span className="wide-only">{cameraOn ? t("head.stop") : t("head.start")}</span><span className="narrow-only">{cameraOn ? t("head.stopShort") : t("head.startShort")}</span></>}</button>
       </div>
     </header>
@@ -906,12 +1032,14 @@ function App() {
             <select value={progIndex} onChange={(event) => pickProgression(Number(event.target.value))}>
               {PROGRESSIONS.map((item, index) => <option key={item.id} value={index}>{tr(item.title)}: {tr(item.subtitle)}</option>)}
             </select></label>
-          {PROGRESSIONS[progIndex].select === "fingers" && <Seg label={t("chords.methodAria")} value={chordMethod} onChange={pickChordMethod} options={[["height", t("chords.height")], ["fingers", t("chords.fingers")]]} />}
-          {heightChords
+          <Seg label={t("chords.methodAria")} value={shownMethod} onChange={pickChordMethod} options={methodOptions} />
+          {shownMethod === "pinch"
+            ? <div className="panel-heading"><span className="eyebrow">{t("chords.pinchEyebrow")}</span><h2>{t("chords.pinchTitle")}</h2><p>{t(chords.length > 4 ? "chords.pinchHelpTwo" : "chords.pinchHelp")}</p></div>
+            : shownMethod === "height"
             ? <div className="panel-heading"><span className="eyebrow">{t("chords.heightEyebrow")}</span><h2>{t("chords.heightTitle")}</h2><p>{t("chords.heightHelp")}</p></div>
             : <div className="panel-heading"><span className="eyebrow">{t("chords.fingersEyebrow")}</span><h2>{t("chords.fingersTitle", { n: chords.length })}</h2><p>{t("chords.fingersHelp")}</p></div>}
-          <div className={`chord-list ${chords.length > 5 ? "wide" : ""}`}>{chords.map((item, index) => <button key={`${item.symbol}-${index}`} type="button" className={`chord-button ${chord === index ? "selected" : ""}`} style={{ "--note": item.color } as React.CSSProperties} onClick={() => pickChord(index)} aria-pressed={chord === index}>
-            <span className="finger-count">{index + 1}</span><span className="chord-symbol">{item.symbol}</span><span className="chord-name">{chordName(item)}</span>
+          <div className={`chord-list ${chords.length > 5 && shownMethod !== "pinch" ? "wide" : ""}`}>{chords.map((item, index) => <button key={`${item.symbol}-${index}`} type="button" className={`chord-button ${chord === index ? "selected" : ""}`} style={{ "--note": item.color } as React.CSSProperties} onClick={() => pickChord(index)} aria-pressed={chord === index}>
+            <span className="finger-count">{index + 1}</span><span className="chord-symbol">{item.symbol}</span><span className="chord-name">{shownMethod === "pinch" ? fingerOf(index) : chordName(item)}</span>
           </button>)}</div>
         </>}
 
@@ -968,8 +1096,8 @@ function App() {
             onDown={(midi) => playKey(midi)} onUp={stopSound} />
           <div className="performance-dock glass">
             <button className={`play-button ${playing ? "active" : ""}`} type="button" onPointerDown={(event) => { event.currentTarget.setPointerCapture(event.pointerId); startSound("manual"); }} onPointerUp={stopSound} onPointerCancel={stopSound} onLostPointerCapture={stopSound}><span>{playing && activeInput === "manual" ? "◉" : "▶"}</span><strong>{mode === "chords" ? t("dock.holdChord") : mode === "notes" ? t("dock.playNote") : t("dock.nextNote")}</strong></button>
-            <button type="button" className="btn ghost mobile-only sheet-trigger" onClick={() => setSheet("mode")} aria-expanded={sheet === "mode"}>{t(`mode.${mode}` as Key)} ▴</button>
-            <button type="button" className="btn ghost mobile-only sheet-trigger" onClick={() => setSheet("sound")} aria-expanded={sheet === "sound"}>♪ {tr(PRESETS[presetIndex].name)}</button>
+            <button type="button" className="btn ghost mobile-only sheet-trigger" onClick={() => setSheet((open) => open === "mode" ? null : "mode")} aria-expanded={sheet === "mode"}>{t(`mode.${mode}` as Key)} ▴</button>
+            <button type="button" className="btn ghost mobile-only sheet-trigger" onClick={() => setSheet((open) => open === "sound" ? null : "sound")} aria-expanded={sheet === "sound"}>♪ {tr(PRESETS[presetIndex].name)}</button>
             <span className="key-hint">{t("dock.space")}</span>
             <span className="dock-divider" />
             <button className={`btn ghost ${recording ? "record-active" : ""}`} type="button" onClick={toggleRecording}><span className="record-dot" />{recording ? t("dock.stopRec") : t("dock.record")}</button>
@@ -988,7 +1116,7 @@ function App() {
         <SheetHead title={t("sheet.sound")} onClose={() => setSheet(null)} />
         {cameraOn && <div className="readout">
           <div className="field-label">{t("read.title")}</div>
-          <div className="readout-row"><span>{t("read.fingers")}</span><b>{handsDetected ? fingers : "–"}</b></div>
+          {!(mode === "chords" && shownMethod === "pinch") && <div className="readout-row"><span>{t("read.fingers")}</span><b>{handsDetected ? fingers : "–"}</b></div>}
           <div className="readout-row"><span>{t("read.pinch")}</span><div className="meter"><i style={{ width: `${pinch}%` }} /></div></div>
           <label className="slider"><span>{t("read.sensitivity")} <b>{Math.round(sensitivity * 100)}%</b></span>
             <input type="range" min="0" max="1" step="0.01" value={sensitivity} onChange={(event) => { setSensitivity(Number(event.target.value)); }} /></label>
@@ -1025,14 +1153,21 @@ function App() {
   </div>;
 }
 
+/** Rotas por "#/", que funcionam em qualquer hospedagem estática. */
+function routeFromHash(): "app" | "about" | "privacy" {
+  if (location.hash.startsWith("#/sobre")) return "about";
+  if (location.hash.startsWith("#/privac")) return "privacy";
+  return "app";
+}
+
 function Root() {
-  const [about, setAbout] = useState(() => location.hash.startsWith("#/sobre"));
+  const [route, setRoute] = useState(routeFromHash);
   useEffect(() => {
-    const onHash = () => { setAbout(location.hash.startsWith("#/sobre")); window.scrollTo(0, 0); };
+    const onHash = () => { setRoute(routeFromHash()); window.scrollTo(0, 0); };
     window.addEventListener("hashchange", onHash);
     return () => window.removeEventListener("hashchange", onHash);
   }, []);
-  return about ? <Landing /> : <App />;
+  return route === "about" ? <Landing /> : route === "privacy" ? <Privacy /> : <App />;
 }
 
 createRoot(document.getElementById("root")!).render(<LangProvider><Root /></LangProvider>);
