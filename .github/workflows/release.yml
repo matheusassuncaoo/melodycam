@@ -1,0 +1,35 @@
+name: Release
+
+# Cada tag de publicação (vX.Y.Z) gera o pacote do site e o publica em Releases.
+on:
+  push:
+    tags: ['v*.*.*']
+
+permissions:
+  contents: write
+
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      # Base "/": o pacote funciona na raiz de qualquer hospedagem estática com HTTPS.
+      - run: npm run build
+      - name: Zip the site
+        run: cd dist && zip -qr "../melodycam-${GITHUB_REF_NAME}-web.zip" .
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          awk -v version="${GITHUB_REF_NAME#v}" '
+            index($0, "## [" version "]") == 1 { found = 1; next }
+            found && /^## \[/ { exit }
+            found { print }
+          ' CHANGELOG.md > notes.md
+          gh release create "$GITHUB_REF_NAME" "melodycam-${GITHUB_REF_NAME}-web.zip" \
+            --title "Melodycam $GITHUB_REF_NAME" --notes-file notes.md --verify-tag

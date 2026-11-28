@@ -2,7 +2,7 @@
 
 Projeto open source para criar e tocar melodias com gestos diante da câmera.
 
-> **Estado:** protótipo em desenvolvimento. **Melodycam** é o nome definido para o projeto.
+> **Versão 1.0.** Toque no navegador: <https://matheusassuncaoo.github.io/melodycam/>. Mudanças em [CHANGELOG.md](CHANGELOG.md); privacidade em [PRIVACY.md](PRIVACY.md).
 
 ## Visão
 
@@ -64,6 +64,10 @@ Clicar na logo abre a página de apresentação (`#/sobre`), com a ideia e a se�
 
 O vídeo da câmera é processado no seu dispositivo e nunca é gravado nem enviado. Um aviso de privacidade (LGPD) aparece antes da primeira ativação. Detalhes em [PRIVACY.md](PRIVACY.md). Licença [MIT](LICENSE); veja também [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md), [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) e [SECURITY.md](SECURITY.md).
 
+## Pinças e orbes
+
+No modo **Pinças** (padrão dos acordes), o polegar é a base e indicador, médio, anelar e mindinho são quatro botões. Até 4 acordes, qualquer mão toca todos; com 5 a 8, a mão esquerda toca do 1º ao 4º e a direita os seguintes. Com as duas pinçando, soa a mais recente e, ao soltá-la, volta a que continua segurada. Cada ponta de dedo carrega um ponto com o nome do acorde, e a pinça vira um orbe ressonante com um anel e uma linha de onda que seguem o áudio. Uma mão apontando ou fechada não conta como pinça. Com a câmera ligada a tela fica limpa: só o acorde atual e uma barra pequena; os painéis abrem sob demanda. A detecção está em `src/fingerPinch.ts` e o desenho em `src/orbs.ts`. Os modos **Subir e descer** e **Dedos** continuam disponíveis.
+
 ## Calibração e celular
 
 Ao ligar a câmera, uma calibração guiada em cinco passos mede a sua pinça (aberta e fechada) e até onde a sua mão alcança, em cima e embaixo. As faixas se ajustam a esse alcance. Dá para pular ou reaproveitar a anterior, e há um botão Recalibrar. A interface é mobile first: no celular os controles ficam em folhas que sobem de baixo e as faixas ocupam só a área livre da tela. O visual de vidro está em `src/studio.css`.
@@ -85,3 +89,11 @@ Para conferir localmente como no Pages:
 ```sh
 $env:BASE_PATH="/melodycam/"; npm run build; npx vite preview
 ```
+
+### Como publicar uma versão
+
+1. Atualize a versão no `package.json` e o `CHANGELOG.md` na `develop`.
+2. Avance a `main` por fast-forward até o commit validado: o site é publicado pelo workflow do Pages.
+3. Crie e envie a tag `vX.Y.Z`: o workflow **Release** gera `melodycam-vX.Y.Z-web.zip` em Releases.
+
+Também funciona na Vercel sem configuração: importe o repositório (projeto Vite, comando `npm run build`, saída `dist`).
