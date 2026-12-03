@@ -1,7 +1,7 @@
 {
   "name": "melodycam",
   "private": true,
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Play ambient chords and melodies in the air with your hands, in the browser. Toque ambient com as mãos, direto no navegador.",
   "license": "MIT",
   "author": "Matheus Assunção da Cunha (https://github.com/matheusassuncaoo)",
