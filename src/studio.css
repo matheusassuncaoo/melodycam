@@ -260,3 +260,18 @@
   .studio.cam-on .sheet-head .grabber { display: none; }
   .studio.cam-on .sheet-head { padding-top: 14px; }
 }
+
+/* ——— Músicas com duas mãos ——— */
+.ribbon em { flex: none; font-style: normal; font-size: 9px; font-weight: 800; letter-spacing: 0.16em; color: var(--fg-dim); margin-right: 4px; }
+.left-ribbon span { border-radius: 10px; min-width: 38px; text-align: center; }
+.left-ribbon span.rest { opacity: 0.5; }
+.left-ribbon span.current { background: var(--note); color: #0d0a22; transform: scale(1.1); }
+.left-ribbon.auto span:first-of-type { border-color: var(--note); }
+.play-button.left-play { background: linear-gradient(180deg, rgba(95, 227, 224, 0.42), rgba(95, 227, 224, 0.18)); }
+.play-button.left-play.active { background: linear-gradient(180deg, rgba(95, 227, 224, 0.8), rgba(95, 227, 224, 0.5)); }
+@media (max-width: 600px) {
+  .ribbon { gap: 4px; }
+  .ribbon span { padding: 4px 7px; }
+  .ribbon span:nth-of-type(n+6) { display: none; }
+  .ribbon em { font-size: 8px; letter-spacing: 0.1em; }
+}

@@ -71,15 +71,22 @@ export const PRESETS: SoundPreset[] = [
   { id: "lead", group: "synth", name: { pt: "Lead 80s", en: "80s Lead" }, mood: { pt: "solo de fliperama", en: "arcade solo" }, wave: "square", unison: 2, spread: 10, sub: 0.3, vibrato: 10, attack: 0.015, decay: 0.6, sustain: 0.55, release: 0.5, cutoff: 2300, echo: 0.35, space: 0.35 },
   { id: "pluck", group: "synth", name: "Pluck", mood: { pt: "gotas no eco", en: "drops in echo" }, wave: "triangle", attack: 0.003, decay: 0.5, sustain: 0.03, release: 0.35, cutoff: 4200, echo: 0.45, space: 0.35 },
   { id: "analog", group: "synth", name: { pt: "Baixo analógico", en: "Analog bass" }, mood: { pt: "grave redondo", en: "round low end" }, wave: "sawtooth", sub: 0.9, attack: 0.01, decay: 0.8, sustain: 0.55, release: 0.35, cutoff: 750, echo: 0.08, space: 0.2 },
-  { id: "drift", group: "synth", name: "Drift", mood: { pt: "pulsos no espaço", en: "pulses in space" }, wave: "sine", attack: 0.03, decay: 0.6, sustain: 0.65, release: 1, cutoff: 2400, echo: 0.45, space: 0.45 }
+  { id: "drift", group: "synth", name: "Drift", mood: { pt: "pulsos no espaço", en: "pulses in space" }, wave: "sine", attack: 0.03, decay: 0.6, sustain: 0.65, release: 1, cutoff: 2400, echo: 0.45, space: 0.45 },
+  { id: "crystal", group: "pad", name: { pt: "Cristal", en: "Crystal" }, mood: { pt: "vidro que respira", en: "breathing glass" }, wave: "sine", partials: [1, 0, 0.35, 0, 0.2, 0, 0.1], unison: 3, spread: 8, shimmer: 0.3, vibrato: 4, attack: 0.8, decay: 2, sustain: 0.75, release: 3.6, cutoff: 4200, echo: 0.35, space: 0.92 },
+  { id: "aurora", group: "pad", name: { pt: "Aurora", en: "Aurora" }, mood: { pt: "vento e brilho", en: "wind and glow" }, wave: "triangle", unison: 4, spread: 20, vibrato: 6, shimmer: 0.18, attack: 1.2, decay: 1.5, sustain: 0.9, release: 3.8, cutoff: 1900, echo: 0.3, space: 0.9 },
+  { id: "kalimba", group: "keys", name: { pt: "Kalimba", en: "Kalimba" }, mood: { pt: "gotas de madeira", en: "wooden drops" }, wave: "sine", partials: [1, 0, 0, 0.35, 0, 0, 0.12], attack: 0.002, decay: 1.1, sustain: 0.02, release: 0.6, cutoff: 5200, echo: 0.32, space: 0.55 },
+  { id: "musicbox", group: "keys", name: { pt: "Caixinha de música", en: "Music box" }, mood: { pt: "metal delicado", en: "delicate metal" }, wave: "sine", partials: [1, 0, 0.15, 0, 0, 0.5, 0, 0.2], shimmer: 0.25, attack: 0.002, decay: 1.8, sustain: 0.03, release: 1.4, cutoff: 7000, echo: 0.36, space: 0.75 },
+  { id: "dreamlead", group: "synth", name: { pt: "Lead sonhador", en: "Dream lead" }, mood: { pt: "solo suave com vibrato", en: "soft solo with vibrato" }, wave: "sawtooth", unison: 3, spread: 9, vibrato: 12, shimmer: 0.12, attack: 0.08, decay: 1, sustain: 0.7, release: 1.2, cutoff: 1700, echo: 0.45, space: 0.7 }
 ];
 
 type VoiceOsc = { osc: OscillatorNode; semitones: number };
-type Voice = { groups: VoiceOsc[][]; gains: GainNode[]; notes: number[]; lfos: OscillatorNode[] };
+type Voice = { groups: VoiceOsc[][]; gains: GainNode[]; notes: number[]; lfos: OscillatorNode[]; preset: SoundPreset };
+/** "main" é o canal de sempre; "accomp" é a mão esquerda nas músicas. */
+export type Channel = "main" | "accomp";
 
 export class Synth {
   private context: AudioContext | null = null;
-  private voice: Voice | null = null;
+  private voices = new Map<Channel, Voice>();
   private analyser: AnalyserNode | null = null;
   private filter: BiquadFilterNode | null = null;
   private echoWet: GainNode | null = null;
@@ -168,19 +175,20 @@ export class Synth {
     return data;
   }
 
-  play(notes: number[], velocity = 1): void {
+  /** Toca notas num canal; `preset` permite um timbre próprio para o canal (ex.: pad na mão esquerda). */
+  play(notes: number[], velocity = 1, channel: Channel = "main", preset: SoundPreset = this.preset): void {
     const context = this.context;
     if (!context) return;
-    this.stop();
+    this.stop(channel);
     const now = context.currentTime;
-    const { attack, decay, sustain, wave, shimmer = 0 } = this.preset;
-    const unison = this.preset.unison ?? 2;
-    const spread = this.preset.spread ?? 6;
+    const { attack, decay, sustain, wave, shimmer = 0 } = preset;
+    const unison = preset.unison ?? 2;
+    const spread = preset.spread ?? 6;
     const peak = (0.13 * velocity * Math.sqrt(2 / unison)) / Math.sqrt(notes.length);
     const groups: VoiceOsc[][] = [];
     const gains: GainNode[] = [];
     const lfos: OscillatorNode[] = [];
-    const { partials, sub = 0, vibrato = 0 } = this.preset;
+    const { partials, sub = 0, vibrato = 0 } = preset;
     const periodic = partials ? context.createPeriodicWave(new Float32Array(partials.length + 1), new Float32Array([0, ...partials])) : null;
     let vibratoDepth: GainNode | null = null;
     if (vibrato > 0) {
@@ -233,15 +241,15 @@ export class Synth {
       groups.push(group);
       gains.push(gain);
     }
-    this.voice = { groups, gains, notes: [...notes], lfos };
+    this.voices.set(channel, { groups, gains, notes: [...notes], lfos, preset });
   }
 
   setGlide(seconds: number): void { this.glide = Math.max(0.03, seconds); }
 
   /** Troca de acorde ou nota sem reataque: cada voz desliza para a nova altura (como um crossfade). */
-  glideTo(notes: number[]): boolean {
+  glideTo(notes: number[], channel: Channel = "main"): boolean {
     const context = this.context;
-    const voice = this.voice;
+    const voice = this.voices.get(channel);
     if (!context || !voice || notes.length !== voice.notes.length) return false;
     const now = context.currentTime;
     voice.groups.forEach((group, index) => {
@@ -258,23 +266,28 @@ export class Synth {
     return true;
   }
 
-  stop(): void {
-    if (!this.context || !this.voice) return;
+  isPlaying(channel: Channel = "main"): boolean { return this.voices.has(channel); }
+
+  stop(channel: Channel = "main"): void {
+    const voice = this.voices.get(channel);
+    if (!this.context || !voice) return;
     const now = this.context.currentTime;
-    const release = this.preset.release;
-    for (const gain of this.voice.gains) {
+    const release = voice.preset.release;
+    for (const gain of voice.gains) {
       const param = gain.gain;
       if (typeof param.cancelAndHoldAtTime === "function") param.cancelAndHoldAtTime(now);
       else param.cancelScheduledValues(now);
       param.setTargetAtTime(0, now, release / 5);
     }
-    for (const group of this.voice.groups) for (const { osc } of group) osc.stop(now + release * 1.5);
-    for (const lfo of this.voice.lfos) lfo.stop(now + release * 1.5);
-    this.voice = null;
+    for (const group of voice.groups) for (const { osc } of group) osc.stop(now + release * 1.5);
+    for (const lfo of voice.lfos) lfo.stop(now + release * 1.5);
+    this.voices.delete(channel);
   }
 
+  stopAll(): void { for (const channel of [...this.voices.keys()]) this.stop(channel); }
+
   async dispose(): Promise<void> {
-    this.stop();
+    this.stopAll();
     if (this.context) await this.context.close();
     this.context = null;
   }

@@ -1,10 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import type { HandLandmarker, NormalizedLandmark } from "@mediapipe/tasks-vision";
-import { PRESETS, SOUND_GROUPS, Synth, validateProject, type Project, type RecordedEvent, type SoundGroup } from "./music";
+import { PRESETS, SOUND_GROUPS, Synth, validateProject, type Channel, type Project, type RecordedEvent, type SoundGroup } from "./music";
 import { CALIB_ORDER, CalibrationFlow, isCalibration, type CalibStep, type Calibration } from "./calibration";
-import { PROGRESSIONS, MAJOR_SCALE, OCTAVES, chordName, noteColor, noteLabel, solfege } from "./notes";
-import { SONGS, songRange, staffPitches } from "./songs";
+import { PROGRESSIONS, MAJOR_SCALE, OCTAVES, chordName, makeChord, noteColor, noteLabel, solfege } from "./notes";
+import { SONGS, leftIndexAt, noteStarts, songRange, staffPitches } from "./songs";
 import { Ema, PinchDetector, VoteFilter, ZoneSelector, pinchRatio, readFingers, type Point } from "./gestures";
 import { ROLE_COLORS, createHandLandmarker, drawOverlay, frameToScreen, type DrawHand, type ZoneOverlay } from "./hands";
 import { Keyboard } from "./Keyboard";
@@ -22,6 +22,10 @@ import "./studio.css";
 
 const BPM = 100;
 const KEY_ROW = ["a", "s", "d", "f", "g", "h", "j", "k"];
+/** A mão esquerda das músicas soa como um pad Dreamscape, por baixo da melodia. */
+const ACCOMP_PRESET = PRESETS.find((preset) => preset.id === "dream") ?? PRESETS[0];
+const ACCOMP_VELOCITY = 0.6;
+const accompNotes = (symbol: string) => makeChord(symbol, 1).notes;
 const CALIB_STORAGE = "melodycam-calibration";
 const CONSENT_STORAGE = "melodycam-consent";
 const PRIVACY_URL = "#/privacidade";
@@ -33,7 +37,8 @@ const effectiveMethod = (method: ChordMethod, progression: number): ChordMethod 
   method === "fingers" && PROGRESSIONS[progression].select === "height" ? "pinch" : method;
 const METHOD_STATUS = { pinch: "status.modeChordsPinch", height: "status.modeChordsHeight", fingers: "status.modeChordsFingers" } as const;
 type NotesAxis = "x" | "y";
-type SongStyle = "sequence" | "staff";
+/** hands: cada mão toca a sua parte. one: a melodia na pinça e os acordes acompanham sozinhos. staff: partitura. */
+type SongStyle = "hands" | "one" | "staff";
 type Target = { notes: number[]; label: string; type: "chord" | "note"; zone?: number; advance?: boolean };
 type Status = { key: Key; vars?: Record<string, string | number> };
 type FrameHand = { points: NormalizedLandmark[]; world: Point[]; sx: number; pinchAt: { x: number; y: number }; anchor: { x: number; y: number } };
@@ -117,10 +122,12 @@ function App() {
   const [progIndex, setProgIndex] = useState(0);
   const [chordMethod, setChordMethod] = useState<ChordMethod>("pinch");
   const [notesAxis, setNotesAxis] = useState<NotesAxis>("x");
-  const [songStyle, setSongStyle] = useState<SongStyle>("sequence");
+  const [songStyle, setSongStyle] = useState<SongStyle>("hands");
+  const [leftPos, setLeftPos] = useState(0);
+  const [accompOn, setAccompOn] = useState<number | null>(null);
   const [octave, setOctave] = useState(1);
   const [zone, setZone] = useState(0);
-  const [songIndex, setSongIndex] = useState(1);
+  const [songIndex, setSongIndex] = useState(0);
   const [songPos, setSongPos] = useState(0);
   const [lit, setLit] = useState<number[]>([]);
   const [cameraOn, setCameraOn] = useState(false);
@@ -165,7 +172,7 @@ function App() {
   const pinchDetectorRef = useRef(new PinchDetector());
   const zoneSelectorRef = useRef(new ZoneSelector(8, 0, 1, 0.3));
   const chordZoneRef = useRef(new ZoneSelector(PROGRESSIONS[0].chords.length, 0, 1, 0.3));
-  const songZoneRef = useRef(new ZoneSelector(staffPitches(SONGS[1]).length, 0, 1, 0.3));
+  const songZoneRef = useRef(new ZoneSelector(staffPitches(SONGS[0]).length, 0, 1, 0.3));
   const pinchEmaRef = useRef(new Ema(0.55));
   const anchorXRef = useRef(new Ema(0.45));
   const anchorYRef = useRef(new Ema(0.45));
@@ -188,12 +195,16 @@ function App() {
   const pinchStackRef = useRef(new PinchStack());
   const singleSideRef = useRef<HandSide>("right");
   const notesAxisRef = useRef<NotesAxis>("x");
-  const songStyleRef = useRef<SongStyle>("sequence");
+  const songStyleRef = useRef<SongStyle>("hands");
+  const leftPosRef = useRef(0);
+  const accompHeldRef = useRef(false);
+  const accompIndexRef = useRef(-1);
+  const accompTimerRef = useRef(0);
   const chordRef = useRef(0);
   const progRef = useRef(0);
   const octaveRef = useRef(1);
   const zoneRef = useRef(0);
-  const songIndexRef = useRef(1);
+  const songIndexRef = useRef(0);
   const songPosRef = useRef(0);
   const swapRef = useRef(false);
   const playingRef = useRef(false);
@@ -260,6 +271,7 @@ function App() {
   const selectMode = (next: Mode) => {
     stopSound();
     stopDemo();
+    resetLeftHand();
     modeRef.current = next;
     setMode(next);
     pinchRef.current = false;
@@ -267,7 +279,7 @@ function App() {
     synthRef.current.setBrightness(0.4333);
     const padPreset = PRESETS[presetIndex].group === "pad";
     if (next === "chords" && !padPreset) choosePreset(0);
-    if (next !== "chords" && padPreset) choosePreset(PRESETS.findIndex((item) => item.id === "piano"));
+    if (next !== "chords" && padPreset) choosePreset(PRESETS.findIndex((item) => item.id === (next === "song" ? "snow" : "piano")));
     say(next === "chords" ? METHOD_STATUS[effectiveMethod(chordMethodRef.current, progRef.current)] : next === "notes" ? "status.modeNotes" : "status.modeSong");
   };
   const pickChord = (index: number) => {
@@ -294,15 +306,15 @@ function App() {
   };
   const pickChordMethod = (next: ChordMethod) => { stopSound(); pinchRef.current = false; resetPinches(); chordMethodRef.current = next; setChordMethod(next); chordZoneRef.current.reset(); say(METHOD_STATUS[next]); };
   const pickNotesAxis = (next: NotesAxis) => { stopSound(); notesAxisRef.current = next; setNotesAxis(next); zoneSelectorRef.current.reset(); };
-  const pickSongStyle = (next: SongStyle) => { stopSound(); songStyleRef.current = next; setSongStyle(next); songZoneRef.current.reset(); };
+  const pickSongStyle = (next: SongStyle) => { stopSound(); pinchRef.current = false; resetPinches(); resetLeftHand(); songStyleRef.current = next; setSongStyle(next); songZoneRef.current.reset(); };
   const pickOctave = (index: number) => { octaveRef.current = index; setOctave(index); };
   const pickSong = (index: number) => {
-    stopSound(); stopDemo();
+    stopSound(); stopDemo(); resetLeftHand();
     songIndexRef.current = index; songPosRef.current = 0;
     songZoneRef.current = new ZoneSelector(staffPitches(SONGS[index]).length, 0, 1, 0.3);
     setSongIndex(index); setSongPos(0);
   };
-  const restartSong = () => { stopDemo(); songPosRef.current = 0; setSongPos(0); };
+  const restartSong = () => { stopDemo(); resetLeftHand(); songPosRef.current = 0; setSongPos(0); };
   const resetCalibrationUi = () => { setCalibStep("find"); setCalibProgress(0); setCalibRetry(false); };
   const startCalibration = () => {
     stopSound();
@@ -435,6 +447,61 @@ function App() {
     setSongPos(songPosRef.current);
   }, []);
 
+  const stopAccomp = useCallback(() => {
+    window.clearTimeout(accompTimerRef.current);
+    synthRef.current.stop("accomp");
+    accompIndexRef.current = -1;
+    setAccompOn(null);
+  }, []);
+
+  /** Faz soar o acorde `index` da mão esquerda; se já houver um soando, desliza para ele sem reataque. */
+  const soundAccomp = useCallback((index: number) => {
+    const chord = SONGS[songIndexRef.current].left[index];
+    if (!chord?.symbol) { stopAccomp(); return; }
+    const synth = synthRef.current;
+    const notes = accompNotes(chord.symbol);
+    const go = () => {
+      if (!synth.glideTo(notes, "accomp")) synth.play(notes, ACCOMP_VELOCITY, "accomp", ACCOMP_PRESET);
+      accompIndexRef.current = index;
+      setAccompOn(index);
+    };
+    if (synth.isReady) go(); else void synth.ready().then(go).catch(() => setMessage(t("err.audio")));
+  }, [stopAccomp]);
+
+  /** Pinça da mão esquerda: toca o próximo acorde (pulando pausas) e o segura enquanto a pinça segurar. */
+  const pressLeft = useCallback(() => {
+    if (accompHeldRef.current) return;
+    accompHeldRef.current = true;
+    const left = SONGS[songIndexRef.current].left;
+    let index = leftPosRef.current % left.length;
+    for (let guard = 0; guard < left.length && !left[index].symbol; guard++) index = (index + 1) % left.length;
+    soundAccomp(index);
+    leftPosRef.current = (index + 1) % left.length;
+    setLeftPos(leftPosRef.current);
+  }, [soundAccomp]);
+  const releaseLeft = useCallback(() => {
+    if (!accompHeldRef.current) return;
+    accompHeldRef.current = false;
+    stopAccomp();
+  }, [stopAccomp]);
+
+  /** Uma mão e Partitura: o acorde certo entra sozinho com a nota tocada e se dissolve se a melodia parar. */
+  const autoAccompany = useCallback((noteIndex: number) => {
+    if (songStyleRef.current === "hands") return;
+    const song = SONGS[songIndexRef.current];
+    const index = leftIndexAt(song, noteStarts(song)[noteIndex] ?? 0);
+    if (index !== accompIndexRef.current) soundAccomp(index);
+    window.clearTimeout(accompTimerRef.current);
+    accompTimerRef.current = window.setTimeout(stopAccomp, 4000);
+  }, [soundAccomp, stopAccomp]);
+
+  const resetLeftHand = () => {
+    accompHeldRef.current = false;
+    stopAccomp();
+    leftPosRef.current = 0;
+    setLeftPos(0);
+  };
+
   const resolveTarget = useCallback((): Target => {
     if (modeRef.current === "chords") {
       const picked = PROGRESSIONS[progRef.current].chords[chordRef.current];
@@ -462,11 +529,11 @@ function App() {
     noteStartRef.current = performance.now();
     activeEventRef.current = { type: target.type, symbol: target.label, notes: target.notes };
     soundingZoneRef.current = target.zone ?? -1;
-    if (target.advance && modeRef.current === "song") advanceSong();
+    if (target.advance && modeRef.current === "song") { const played = songPosRef.current; advanceSong(); autoAccompany(played); }
     setLit(target.notes);
     say("status.playingLabel", { label: target.label });
     return true;
-  }, [commitActiveEvent, advanceSong, say]);
+  }, [commitActiveEvent, advanceSong, autoAccompany, say]);
 
   const startSound = useCallback((input: "camera" | "manual", override?: Target) => {
     if (playingRef.current) return;
@@ -479,7 +546,7 @@ function App() {
       noteStartRef.current = performance.now();
       soundingZoneRef.current = target.zone ?? -1;
       activeEventRef.current = { type: target.type, symbol: target.label, notes: target.notes };
-      if (target.advance && modeRef.current === "song") advanceSong();
+      if (target.advance && modeRef.current === "song") { const played = songPosRef.current; advanceSong(); autoAccompany(played); }
       setLit(target.notes);
       setPlaying(true);
       setActiveInput(input);
@@ -491,7 +558,7 @@ function App() {
       if (request !== soundRequestRef.current || (input === "camera" && !cameraRef.current)) return;
       go();
     }).catch(() => setMessage(t("err.audio")));
-  }, [resolveTarget, advanceSong, say]);
+  }, [resolveTarget, advanceSong, autoAccompany, say]);
 
   /** Clique em tecla do teclado em tela, ou tecla do computador. */
   const playKey = useCallback((midi: number) => {
@@ -592,6 +659,68 @@ function App() {
     else say("status.pinchHint");
   };
 
+  /** Músicas com as mãos: a pinça da direita toca a melodia e a da esquerda os acordes (no estilo Duas mãos). */
+  const playSongHands = (hands: FrameHand[], stamp: number, canvas: HTMLCanvasElement, video: HTMLVideoElement) => {
+    const song = SONGS[songIndexRef.current];
+    const twoHands = songStyleRef.current === "hands";
+    const source = { w: video.videoWidth || 1280, h: video.videoHeight || 720 };
+    const view = { w: canvas.clientWidth || window.innerWidth, h: canvas.clientHeight || window.innerHeight };
+    const sorted = [...hands].sort((a, b) => a.sx - b.sx);
+    const bySide: Partial<Record<HandSide, FrameHand>> = {};
+    if (sorted.length >= 2) { bySide.left = sorted[0]; bySide.right = sorted[sorted.length - 1]; }
+    else if (sorted.length === 1) {
+      if (!twoHands) bySide.right = sorted[0];
+      else {
+        // Margem no meio da tela para a mão não ficar trocando de papel.
+        const x = sorted[0].sx;
+        if (x > 0.55) singleSideRef.current = "right"; else if (x < 0.45) singleSideRef.current = "left";
+        bySide[singleSideRef.current] = sorted[0];
+      }
+    }
+    if (swapRef.current && twoHands) { const left = bySide.left; bySide.left = bySide.right; bySide.right = left; }
+
+    const pressed: Record<HandSide, boolean> = { left: false, right: false };
+    const scene: OrbHand[] = [];
+    const total = song.notes.length;
+    for (const side of ["left", "right"] as const) {
+      const hand = bySide[side];
+      const detector = fingerPinchRef.current[side];
+      const ratios = hand ? fingerRatios(hand.world) : null;
+      const finger = detector.update(ratios, stamp, hand ? curledFingers(hand.world) : []);
+      pressed[side] = finger >= 0;
+      if (!hand || !ratios || (side === "left" && !twoHands)) continue;
+      const tip = frameToScreen(hand.points[finger >= 0 ? PINCH_TIPS[finger] : PINCH_TIPS[0]], source, view);
+      const closeness = Math.max(0, Math.min(1, (0.95 - Math.min(...ratios)) / (0.95 - detector.engageAt)));
+      let label = "";
+      let color = "#ffffff";
+      if (side === "right") {
+        // Segurando: mostra a nota que soa. Solta: mostra a próxima.
+        const midi = song.notes[(songPosRef.current + (finger >= 0 ? total - 1 : 0)) % total].midi;
+        label = solfege(midi);
+        color = noteColor(midi);
+      } else {
+        const left = song.left;
+        let index = finger >= 0 && accompIndexRef.current >= 0 ? accompIndexRef.current : leftPosRef.current % left.length;
+        for (let guard = 0; guard < left.length && !left[index].symbol; guard++) index = (index + 1) % left.length;
+        const symbol = left[index].symbol ?? "";
+        label = symbol;
+        color = symbol ? makeChord(symbol, 1).color : color;
+      }
+      scene.push({ key: side, thumb: frameToScreen(hand.points[THUMB_TIP], source, view), fingers: [{ slot: side === "right" ? 0 : 1, ...tip, label, color, closeness, active: finger >= 0 }] });
+    }
+
+    if (pressed.right && !pinchRef.current) startSound("camera");
+    else if (!pressed.right && pinchRef.current) stopSound();
+    pinchRef.current = pressed.right;
+    if (twoHands) { if (pressed.left) pressLeft(); else releaseLeft(); }
+
+    orbSceneRef.current = { hands: scene, leading: pressed.right ? "right:0" : pressed.left && twoHands ? "left:1" : null };
+    drawOverlay(canvas, video, [], null);
+    if (hands.length === 0) say("status.noHands");
+    else if (pressed.right) say("status.playing");
+    else say(twoHands ? "status.songHandsHint" : "status.pinchNext");
+  };
+
   const processFrame = useCallback(() => {
     const video = videoRef.current;
     const canvas = canvasRef.current;
@@ -651,6 +780,10 @@ function App() {
     const prog = PROGRESSIONS[progRef.current];
     if (currentMode === "chords" && effectiveMethod(chordMethodRef.current, progRef.current) === "pinch") {
       playPinches(hands, stamp, canvas, video);
+      return;
+    }
+    if (currentMode === "song" && songStyleRef.current !== "staff") {
+      playSongHands(hands, stamp, canvas, video);
       return;
     }
     orbSceneRef.current = null;
@@ -810,6 +943,8 @@ function App() {
     flowRef.current = null;
     setCalibStep(null);
     resetPinches();
+    accompHeldRef.current = false;
+    stopAccomp();
     pinchRef.current = false;
     lastVideoTimeRef.current = -1;
     stopSound();
@@ -874,20 +1009,28 @@ function App() {
   const stopDemo = useCallback(() => {
     timersRef.current.forEach(clearTimeout);
     timersRef.current = [];
-    synthRef.current.stop();
+    synthRef.current.stopAll();
+    accompHeldRef.current = false;
+    stopAccomp();
     setDemoPlaying(false);
     setLit((current) => playingRef.current ? current : []);
-  }, []);
+  }, [stopAccomp]);
 
-  const playSequence = useCallback(async (items: { pitches: number[]; at: number; length: number }[], key: Key, vars?: Record<string, string | number>) => {
+  const playSequence = useCallback(async (items: { pitches: number[]; at: number; length: number; channel?: Channel }[], key: Key, vars?: Record<string, string | number>) => {
     stopSound();
     stopDemo();
     await synthRef.current.ready();
     setDemoPlaying(true);
     say(key, vars);
     for (const item of items) {
-      timersRef.current.push(window.setTimeout(() => { synthRef.current.play(item.pitches); setLit(item.pitches); }, item.at));
-      timersRef.current.push(window.setTimeout(() => { synthRef.current.stop(); setLit([]); }, item.at + item.length));
+      const channel = item.channel ?? "main";
+      const accomp = channel === "accomp";
+      timersRef.current.push(window.setTimeout(() => {
+        if (accomp) { synthRef.current.play(item.pitches, ACCOMP_VELOCITY, "accomp", ACCOMP_PRESET); return; }
+        synthRef.current.play(item.pitches);
+        setLit(item.pitches);
+      }, item.at));
+      timersRef.current.push(window.setTimeout(() => { synthRef.current.stop(channel); if (!accomp) setLit([]); }, item.at + item.length));
     }
     const end = Math.max(...items.map((item) => item.at + item.length));
     timersRef.current.push(window.setTimeout(() => { setDemoPlaying(false); say("status.playbackDone"); }, end + 400));
@@ -896,11 +1039,16 @@ function App() {
   const listenSong = () => {
     const ms = 60000 / song.tempo;
     let cursor = 0;
-    const items = song.notes.map((note) => {
+    const items: { pitches: number[]; at: number; length: number; channel?: Channel }[] = song.notes.map((note) => {
       const item = { pitches: [note.midi], at: cursor * ms, length: Math.max(80, note.beats * ms * 0.88) };
       cursor += note.beats;
       return item;
     });
+    let beat = 0;
+    for (const chord of song.left) {
+      if (chord.symbol) items.push({ pitches: accompNotes(chord.symbol), at: beat * ms, length: chord.beats * ms, channel: "accomp" as const });
+      beat += chord.beats;
+    }
     void playSequence(items, "status.listening", { title: tr(song.title) });
   };
 
@@ -915,6 +1063,7 @@ function App() {
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.repeat || event.target instanceof HTMLInputElement || event.target instanceof HTMLSelectElement) return;
       if (event.key === "Escape") { setSheet(null); return; }
+      if (event.key === "Enter" && modeRef.current === "song" && songStyleRef.current === "hands") { event.preventDefault(); pressLeft(); return; }
       if (event.code === "Space") { event.preventDefault(); startSound("manual"); return; }
       const lower = event.key.toLowerCase();
       const row = KEY_ROW.indexOf(lower);
@@ -922,7 +1071,10 @@ function App() {
       const index = Number(event.key) - 1;
       if (index >= 0 && index < PROGRESSIONS[progRef.current].chords.length && modeRef.current === "chords") pickChord(index);
     };
-    const onKeyUp = (event: KeyboardEvent) => { if (event.code === "Space" || KEY_ROW.includes(event.key.toLowerCase())) stopSound(); };
+    const onKeyUp = (event: KeyboardEvent) => {
+      if (event.key === "Enter") { releaseLeft(); return; }
+      if (event.code === "Space" || KEY_ROW.includes(event.key.toLowerCase())) stopSound();
+    };
     const onVisibility = () => { if (document.hidden) stopSound(); };
     window.addEventListener("keydown", onKeyDown);
     window.addEventListener("keyup", onKeyUp);
@@ -932,7 +1084,7 @@ function App() {
       window.removeEventListener("keyup", onKeyUp);
       document.removeEventListener("visibilitychange", onVisibility);
     };
-  }, [startSound, stopSound, playKey]);
+  }, [startSound, stopSound, playKey, pressLeft, releaseLeft]);
 
   useEffect(() => () => {
     cameraRef.current = false;
@@ -987,6 +1139,12 @@ function App() {
   const nowCaption = mode === "chords" ? t("stage.chord") : mode === "notes" ? t("stage.note") : t("stage.nextNote");
   const nowText = mode === "chords" ? chords[chord].symbol : solfege(focusMidi);
   const nowName = mode === "chords" ? chordName(chords[chord]) : mode === "notes" ? t("notes.octave", { oct: tr(OCTAVES[octave].name).toLowerCase(), note: noteLabel(focusMidi) }) : tr(song.title);
+  const starts = noteStarts(song);
+  const leftFrom = songStyle === "hands" ? (accompOn ?? leftPos) : leftIndexAt(song, starts[songPos % song.notes.length] ?? 0);
+  const leftRibbon = mode === "song" ? Array.from({ length: Math.min(5, song.left.length) }, (_, i) => {
+    const index = (leftFrom + i) % song.left.length;
+    return { index, key: leftFrom + i, symbol: song.left[index].symbol };
+  }) : [];
   const ribbon = mode === "song" ? Array.from({ length: 8 }, (_, i) => ({ index: songPos + i, note: song.notes[(songPos + i) % song.notes.length], wrap: songPos + i >= song.notes.length })) : [];
   const shownMethod = effectiveMethod(chordMethod, progIndex);
   const methodOptions: [ChordMethod, string][] = [["pinch", t("chords.pinch")], ["height", t("chords.height")]];
@@ -1051,8 +1209,8 @@ function App() {
         </>}
 
         {mode === "song" && <>
-          <div className="panel-heading"><span className="eyebrow">{t("song.eyebrow")}</span><h2>{t("song.title")}</h2><p>{t(songStyle === "sequence" ? "song.helpSequence" : "song.helpStaff")}</p></div>
-          <Seg label={t("song.styleAria")} value={songStyle} onChange={pickSongStyle} options={[["sequence", t("song.sequence")], ["staff", t("song.staff")]]} />
+          <div className="panel-heading"><span className="eyebrow">{t("song.eyebrow")}</span><h2>{t("song.title")}</h2><p>{t(songStyle === "hands" ? "song.helpHands" : songStyle === "one" ? "song.helpOne" : "song.helpStaff")}</p></div>
+          <Seg label={t("song.styleAria")} value={songStyle} onChange={pickSongStyle} options={[["hands", t("song.hands")], ["one", t("song.one")], ["staff", t("song.staff")]]} />
           <div className="song-list">{SONGS.map((item, index) => <button key={item.id} type="button" className={`song-button ${songIndex === index ? "selected" : ""}`} onClick={() => pickSong(index)} aria-pressed={songIndex === index}>
             <strong>{tr(item.title)}</strong><small>{t("song.meta", { subtitle: tr(item.subtitle), n: item.notes.length })}</small></button>)}</div>
           <div className="song-actions"><button type="button" className="btn ghost" onClick={demoPlaying ? stopDemo : listenSong}>{demoPlaying ? t("song.stop") : t("song.listen")}</button><button type="button" className="btn ghost" onClick={restartSong}>{t("song.restart")}</button></div>
@@ -1065,9 +1223,11 @@ function App() {
             <strong>{nowText}</strong>
             <span className="now-text"><span className="now-caption">{nowCaption}</span><span className="now-name">{nowName}</span></span>
           </div>
-          {mode === "song" && <div className="ribbon" aria-label={t("song.ribbon")}>{ribbon.map(({ index, note, wrap }) =>
+          {mode === "song" && <div className="ribbon" aria-label={t("song.ribbon")}><em>{t("song.melodyTag")}</em>{ribbon.map(({ index, note, wrap }) =>
             <span key={index} className={index === songPos ? "current" : ""} style={{ "--note": noteColor(note.midi) } as React.CSSProperties}>{wrap ? "↺ " : ""}{solfege(note.midi)}</span>)}
             <small>{songPos + 1}/{song.notes.length}</small></div>}
+          {mode === "song" && <div className={`ribbon left-ribbon ${songStyle === "hands" ? "" : "auto"}`} aria-label={t("song.leftRibbon")}><em>{t(songStyle === "hands" ? "song.chordsTag" : "song.autoTag")}</em>{leftRibbon.map(({ index, key, symbol }) =>
+            <span key={key} className={`${accompOn === index ? "current" : ""} ${symbol ? "" : "rest"}`} style={{ "--note": symbol ? makeChord(symbol, 1).color : "#837c9f" } as React.CSSProperties}>{symbol ?? "–"}</span>)}</div>}
           {!calibrating && <div className="stage-hint" role="status" aria-live="polite">{t(status.key, status.vars)}</div>}
         </div>
         <div className="play-area" ref={playAreaRef}>
@@ -1096,6 +1256,7 @@ function App() {
             onDown={(midi) => playKey(midi)} onUp={stopSound} />
           <div className="performance-dock glass">
             <button className={`play-button ${playing ? "active" : ""}`} type="button" onPointerDown={(event) => { event.currentTarget.setPointerCapture(event.pointerId); startSound("manual"); }} onPointerUp={stopSound} onPointerCancel={stopSound} onLostPointerCapture={stopSound}><span>{playing && activeInput === "manual" ? "◉" : "▶"}</span><strong>{mode === "chords" ? t("dock.holdChord") : mode === "notes" ? t("dock.playNote") : t("dock.nextNote")}</strong></button>
+            {mode === "song" && songStyle === "hands" && <button className={`play-button left-play ${accompOn !== null ? "active" : ""}`} type="button" onPointerDown={(event) => { event.currentTarget.setPointerCapture(event.pointerId); pressLeft(); }} onPointerUp={releaseLeft} onPointerCancel={releaseLeft} onLostPointerCapture={releaseLeft}><span>◐</span><strong>{t("dock.leftChord")}</strong></button>}
             <button type="button" className="btn ghost mobile-only sheet-trigger" onClick={() => setSheet((open) => open === "mode" ? null : "mode")} aria-expanded={sheet === "mode"}>{t(`mode.${mode}` as Key)} ▴</button>
             <button type="button" className="btn ghost mobile-only sheet-trigger" onClick={() => setSheet((open) => open === "sound" ? null : "sound")} aria-expanded={sheet === "sound"}>♪ {tr(PRESETS[presetIndex].name)}</button>
             <span className="key-hint">{t("dock.space")}</span>

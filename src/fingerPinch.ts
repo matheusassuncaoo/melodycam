@@ -50,7 +50,10 @@ export class FingerPinch {
       const best = ratios.indexOf(Math.min(...ratios));
       const second = Math.min(...ratios.filter((_, index) => index !== best));
       // Três ou mais dedos junto do polegar é mão fechada, não uma pinça.
-      const fist = ratios.filter((value) => value < this.engage * 1.25).length >= 3;
+      // Mão fechada = três ou mais dedos dobrados. Sem essa informação, cai na distância ao polegar.
+      const fist = curled.length
+        ? curled.filter(Boolean).length >= 3
+        : ratios.filter((value) => value < this.engage * 1.25).length >= 3;
       const clear = second - ratios[best] > 0.05 || ratios[best] < this.engage * 0.65;
       // Pinça de verdade deixa os outros dedos soltos. Com dois ou mais deles dobrados é uma mão
       // apontando ou fechando, em que o polegar descansa sobre um dedo sem querer tocar.
